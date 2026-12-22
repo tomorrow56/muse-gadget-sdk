@@ -1,6 +1,15 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates. Apache-2.0.
 export const DEFAULT_LANGUAGE = 'en';
 export const TEXT = {
+  destination: ['Chat destination', '会話先'],
+  destinationLabel: ['Send messages to', 'メッセージの送信先'],
+  mainChat: ['Main chat', 'メインチャット'],
+  sideChat: ['Side chat', 'サイドチャット'],
+  'setting.chat_session': ['Session ID', 'セッションID'],
+  generate: ['Generate new ID', '新しいIDを生成'],
+  sessionHint: ['Enter an existing ID or generate one. Use up to 64 letters, digits, underscores or hyphens. The first message creates the chat.', '既存のIDを入力するか、新しいIDを生成します。半角英数字、_、- が使えます（64文字以内）。初回送信時に会話が作成されます。'],
+  routeHint: ['Save and restart the device to switch chats.', '変更を保存して本体を再起動すると会話先が切り替わります。'],
+  pendingRoute: ['Saved. Restart the device to switch chats.', '保存済みです。会話先を切り替えるには本体を再起動してください。'],
   title: ['Muse USB settings', 'Muse USB設定'],
   language: ['Language', '表示言語'],
   eyebrow: ['Make Muse your own, over USB.', 'USBで、手元のMuseを整える。'],

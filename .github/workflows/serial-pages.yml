@@ -1,0 +1,48 @@
+name: Publish Web Serial UI
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'esp32/tools/muse/serial_*'
+      - '.github/workflows/serial-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: serial-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'tomorrow56/muse-gadget-sdk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: esp32/tools/muse
+      - name: Test and stage only browser files
+        working-directory: esp32/tools/muse
+        run: |
+          node --test serial*.test.mjs
+          mkdir "$RUNNER_TEMP/site"
+          cp serial_setup.html "$RUNNER_TEMP/site/index.html"
+          cp serial_setup.css serial_setup.mjs serial_i18n.mjs serial_status.mjs serial_settings.mjs "$RUNNER_TEMP/site/"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v4

@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Muse USB settings</title>
-  <link rel="stylesheet" href="serial_setup.css?v=tts-voice-1">
+  <link rel="stylesheet" href="serial_setup.css?v=side-chat-1">
 </head>
 <body>
   <main>
@@ -55,6 +55,21 @@
             </select>
             <p id="tts-help" class="hint" data-i18n="ttsUnavailable">Requires firmware with Japanese Google TTS voice settings.</p>
           </section>
+          <section class="card settings-card" id="routing" hidden>
+            <h2 data-i18n="destination">Chat destination</h2>
+            <label for="destination" data-i18n="destinationLabel">Send replies to</label>
+            <select id="destination">
+              <option value="main" data-i18n="mainChat">Main chat</option>
+              <option value="side" data-i18n="sideChat">Side chat</option>
+            </select>
+            <div id="side-fields" hidden>
+              <label for="chat_session" data-i18n="setting.chat_session">Session ID</label>
+              <input id="chat_session" type="text" required maxlength="64" pattern="[A-Za-z0-9_\-]+" autocomplete="off" spellcheck="false">
+              <button id="generate" type="button" class="secondary" data-i18n="generate">New ID</button>
+              <p class="hint" data-i18n="sessionHint"></p>
+            </div>
+            <p class="hint" id="route-status" role="status"></p>
+          </section>
         </div>
       </fieldset>
       <div class="actions"><div><strong id="change-count">Waiting for device settings</strong><p id="saved">Current values are read again on every connection.</p></div><button id="save" type="submit" data-i18n="save" disabled>Save changes</button></div>
@@ -73,6 +88,6 @@
     <details class="help"><summary data-i18n="history">Activity</summary><ol id="events" aria-label="Activity" data-i18n-aria="history"></ol></details>
     <footer>USB SERIAL · 115200 bps <span data-i18n="footer">Settings stay on your device.</span></footer>
   </main>
-  <script type="module" src="serial_setup.mjs?v=tts-voice-1"></script>
+  <script type="module" src="serial_setup.mjs?v=side-chat-1"></script>
 </body>
 </html>

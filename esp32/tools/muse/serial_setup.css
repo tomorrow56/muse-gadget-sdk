@@ -188,7 +188,11 @@ input[type=range] {
   margin:8px 0;
   cursor:pointer
 }
-input[type=number] {
+#routing { grid-column: 1 / -1; }
+#routing[hidden] { display: none; }
+#generate { margin-top: 12px; }
+#route-status { overflow-wrap: anywhere; }
+input[type=text], input[type=number] {
   font:inherit;
   width:100%;
   padding:10px 12px;

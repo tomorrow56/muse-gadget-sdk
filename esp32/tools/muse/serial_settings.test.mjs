@@ -17,6 +17,7 @@ class Port {
       else if (command.startsWith('>')) {
         const [key, raw] = command.slice(1).split('=');
         if (key === 'tts_voice') this.state.tts.voice = raw;
+        else if (key === 'chat_session') this.state.chat_session = raw;
         else this.state.device[key] = key === 'speaker' ? raw === '1' : Number(raw);
         this.emit(`\x1b[32mI (12) muse_ble: cmd ${key}=${raw} -> ok\x1b[0m\r\n`);
       }
@@ -139,4 +140,19 @@ test('malformed voice status fails while custom build defaults remain readable',
   assert.throws(() => parseStatus('@status ' + JSON.stringify(status)), { code: 'STATUS' });
   status.tts.voice = 'ja-JP-Neural2-B';
   assert.equal(settingValue(parseStatus('@status ' + JSON.stringify(status)), 'tts_voice'), 'ja-JP-Neural2-B');
+});
+
+test('side chat selection persists its ID and can return to main', async t => {
+  const port = new Port();
+  assert.ok(!settingKeys(port.state).includes('chat_session'));
+  port.state.chat_session = '';
+  const { session } = await connect(port);
+  t.after(() => session.close());
+  for (const id of ['spotpear-1', '']) {
+    const status = await session.set('chat_session', id);
+    assert.equal(settingValue(status, 'chat_session'), id);
+  }
+  for (const bad of ['a'.repeat(65), 'a\n>sleep=0', 'a b', null]) {
+    assert.throws(() => session.set('chat_session', bad), { code: 'VALUE' });
+  }
 });

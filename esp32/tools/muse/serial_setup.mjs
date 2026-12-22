@@ -1,6 +1,6 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates. Apache-2.0.
-import { MuseSerial, SETTINGS, TTS_VOICES, settingKeys, settingValue } from './serial_settings.mjs?v=tts-voice-1';
-import { DEFAULT_LANGUAGE, TEXT, translate, errorText } from './serial_i18n.mjs?v=tts-voice-1';
+import { MuseSerial, SETTINGS, TTS_VOICES, settingKeys, settingValue } from './serial_settings.mjs?v=side-chat-1';
+import { DEFAULT_LANGUAGE, TEXT, translate, errorText } from './serial_i18n.mjs?v=side-chat-1';
 import { flattenStatus, statusValue } from './serial_status.mjs';
 const $ = id => document.getElementById(id);
 let session = null, confirmed = null, busy = false, language = DEFAULT_LANGUAGE, readAt = null;
@@ -8,7 +8,17 @@ let notice = { key: 'initial', kind: '', params: {} };
 const history = [], keys = Object.keys(SETTINGS);
 const t = (key, params) => translate(language, key, params);
 const clock = time => new Date(time).toLocaleString(language === 'ja' ? 'ja-JP' : 'en-US');
-const values = () => Object.fromEntries(keys.map(key => [key, key === 'speaker' ? $(key).checked : key === 'tts_voice' ? $(key).value : $(key).value === '' ? NaN : Number($(key).value)]));
+function values() {
+  return {
+    speaker: $('speaker').checked,
+    chat_session: $('destination').value === 'side' ? $('chat_session').value : '',
+    tts_voice: $('tts_voice').value,
+    volume: $('volume').valueAsNumber,
+    brightness: $('brightness').valueAsNumber,
+    mic_gain: $('mic_gain').valueAsNumber,
+    sleep: $('sleep').valueAsNumber,
+  };
+}
 function params(raw = {}) {
   return { ...raw, ...(raw.setting ? { setting: t(`setting.${raw.setting}`) } : {}), ...(raw.error ? { error: errorText(language, raw.error) } : {}) };
 }
@@ -45,6 +55,12 @@ function update() {
   $('connection').textContent = t(busy ? 'busy' : online ? 'online' : 'offline');
   $('connection').classList.toggle('online', online);
   $('fields').disabled = busy || !online || !confirmed;
+  const supported = confirmed && settingKeys(confirmed).includes('chat_session');
+  $('routing').hidden = !supported;
+  const side = supported && $('destination').value === 'side';
+  $('side-fields').hidden = !side;
+  $('chat_session').disabled = !side;
+  $('route-status').textContent = t(supported && confirmed.chat_session !== confirmed.active_session ? 'pendingRoute' : 'routeHint');
   const ttsAvailable = confirmed && settingKeys(confirmed).includes('tts_voice');
   $('tts_voice').disabled = busy || !online || !ttsAvailable;
   $('tts-help').textContent = t(ttsAvailable ? 'ttsHint' : 'ttsUnavailable');
@@ -63,6 +79,7 @@ function update() {
 function show(status, { preserveDraft = false } = {}) {
   confirmed = status; readAt = Date.now();
   if (!preserveDraft) {
+    $('destination').value = status.chat_session ? 'side' : 'main';
     $('tts-custom')?.remove();
     const voice = settingValue(status, 'tts_voice');
     if (voice && !TTS_VOICES.includes(voice)) {
@@ -126,6 +143,11 @@ $('settings').onsubmit = e => {
       message('saveFailed', 'error', { setting: saving, error }); event('eventFailed');
     }
   });
+};
+$('destination').onchange = update;
+$('generate').onclick = () => {
+  $('chat_session').value = crypto.randomUUID();
+  update();
 };
 for (const key of keys) $(key).addEventListener('input', update);
 for (const button of document.querySelectorAll('[data-sleep]')) button.onclick = () => { $('sleep').value = button.dataset.sleep; update(); };

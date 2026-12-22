@@ -8,19 +8,28 @@ export const TTS_VOICES = Object.freeze(['ja-JP-Wavenet-A', 'ja-JP-Wavenet-B', '
 export const SETTINGS = Object.freeze({
   sleep: { min: 0, max: 3600 }, brightness: { min: 10, max: 100 },
   volume: { min: 0, max: 100 }, mic_gain: { min: 0, max: 36 }, speaker: { boolean: true },
+  chat_session: { optional: true },
   tts_voice: { choices: TTS_VOICES, optional: true },
 });
 
 export function settingValue(status, key) {
+  if (key === 'chat_session') return status.chat_session;
   return key === 'tts_voice' ? status.tts?.voice : status.device[key];
 }
 export function settingKeys(status) {
   return Object.keys(SETTINGS).filter(key => !SETTINGS[key].optional ||
-    (status.tts?.enabled === true && status.tts?.language === 'ja-JP'));
+    (key === 'chat_session' ? typeof status.chat_session === 'string' :
+      status.tts?.enabled === true && status.tts?.language === 'ja-JP'));
 }
 export function validateSetting(key, value) {
   const rule = Object.hasOwn(SETTINGS, key) ? SETTINGS[key] : null;
   if (!rule) throw new MuseSerialError('KEY', 'This setting is not supported.');
+  if (key === 'chat_session') {
+    if (typeof value !== 'string' || value.length > 64 || /[^A-Za-z0-9_-]/.test(value)) {
+      throw new MuseSerialError('VALUE', 'Invalid session ID.');
+    }
+    return value;
+  }
   if (rule.choices ? !rule.choices.includes(value) : rule.boolean ? typeof value !== 'boolean' :
     !Number.isInteger(value) || value < rule.min || value > rule.max) {
     throw new MuseSerialError('VALUE', 'The value is outside the allowed range.');
@@ -38,7 +47,7 @@ export function parseStatus(line) {
     // Preserve a custom build-default voice as read-only current status.
     if (SETTINGS[key].choices) {
       if (typeof value !== 'string' || !value || value.length > 127) throw new MuseSerialError('STATUS', 'Invalid voice status.');
-    } else validateSetting(key, value);
+    } else if (key !== 'chat_session' || value !== '!') validateSetting(key, value);
   }
   return status;
 }
