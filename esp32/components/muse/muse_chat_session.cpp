@@ -243,6 +243,9 @@ struct conn_t {
     uint8_t *ws, *rx, *tf, *sr, *svc, *env;   /* PSRAM scratch */
     int64_t next_id;
     int64_t sub_id;
+#if MUSE_SIDE_CHAT
+    bool retried_subscription;
+#endif
     int64_t last_rx_us, last_ping_us, last_use_us;
 };
 
@@ -1296,7 +1299,17 @@ static bool resolve_vm(char *err, size_t err_cap)
 static bool open_subscription(void)
 {
     s_last_seq = s_last_row_seq = s_last_user_seq = 0;
-    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", "{}",
+    const char *request = "{}";
+#if MUSE_SIDE_CHAT
+    char destination[MUSE_SESSION_CAP + 24];
+    const char *id = muse_active_session();
+    if (*id == '!') return false;
+    if (*id) {
+        snprintf(destination, sizeof(destination), "{\"session_id\":\"%s\"}", id);
+        request = destination;
+    }
+#endif
+    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", request,
                                 true);
     return s_conn.sub_id != 0;
 }
@@ -1441,6 +1454,9 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.next_id = 1;
     c.last_rx_us = c.last_ping_us = c.last_use_us = now_us();
     s_connected = true;
+#if MUSE_SIDE_CHAT
+    s_conn.retried_subscription = false;
+#endif
     if (!open_subscription()) {
         strlcpy(err, "Subscribe failed", err_cap);
         return false;
@@ -1779,11 +1795,27 @@ static bool send_note_part(bool last)
  */
 static bool open_note(void)
 {
-    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+#if MUSE_SIDE_CHAT
+    char head[MUSE_NOTE_HEAD_MAX + MUSE_SESSION_CAP + 20];
+#else
+    char head[MUSE_NOTE_HEAD_MAX];
+#endif
     size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
     if (!head_len) {
         return false;
     }
+#if MUSE_SIDE_CHAT
+    /* Insert the validated ID after the opening brace, before streaming the WAV. */
+    const char *session = muse_active_session();
+    if (*session) {
+        char field[MUSE_SESSION_CAP + 20];
+        int n = snprintf(field, sizeof(field), "\"session_id\":\"%s\",", session);
+        if (*session == '!' || n <= 0 || (size_t)n >= sizeof(field) || head_len + n >= sizeof(head)) return false;
+        memmove(head + 1 + n, head + 1, head_len);
+        memcpy(head + 1, field, n);
+        head_len += n;
+    }
+#endif
     s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
     if (!s_turn.chat_id) {
         return false;
@@ -1948,6 +1980,13 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
         return;
     }
     cJSON *body = provided ? provided : cJSON_CreateObject();
+#if MUSE_SIDE_CHAT
+    const char *session = muse_active_session();
+    if (*session && body && !cJSON_AddStringToObject(body, "session_id", session)) {
+        cJSON_Delete(body);
+        body = nullptr;
+    }
+#endif
     if (!body || !cJSON_AddStringToObject(body, "node_id", node)) {   // never a body without its node
         cJSON_Delete(body);
         option_unsent("Out of memory. Try again.");
@@ -3078,6 +3117,15 @@ static void incoming_play(uint32_t gen)
 
 static void on_event(cJSON *line)
 {
+#if MUSE_SIDE_CHAT
+    const char *session = muse_active_session();
+    cJSON *data = cJSON_GetObjectItem(line, "payload");
+    const char *scope = cJSON_GetStringValue(cJSON_GetObjectItem(data, "session_id"));
+    if (!scope) scope = cJSON_GetStringValue(cJSON_GetObjectItem(line, "session_id"));
+    bool thread = cJSON_IsTrue(cJSON_GetObjectItem(data, "is_thread")) ||
+                  cJSON_IsTrue(cJSON_GetObjectItem(line, "is_thread"));
+    if (*session ? (!scope || strcmp(scope, session)) : thread) return;
+#endif
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
         return;   /* the subscription ack */
     }
@@ -3281,7 +3329,19 @@ static void on_chat_ack(stream_t *s)
     s->line[s->len] = '\0';
     cJSON *root = cJSON_Parse(s->line);
     cJSON *result = cJSON_GetObjectItem(root, "result");
-    take_ack(cJSON_IsObject(result) ? result : root);
+    cJSON *ack = cJSON_IsObject(result) ? result : root;
+#if MUSE_SIDE_CHAT
+    const char *session = muse_active_session();
+    if (*session) {
+        const char *scope = cJSON_GetStringValue(cJSON_GetObjectItem(ack, "session_id"));
+        if (!scope || strcmp(session, scope) || !cJSON_IsTrue(cJSON_GetObjectItem(ack, "is_thread"))) {
+            cJSON_Delete(root);
+            turn_fail("CHECK SIDE CHAT");
+            return;
+        }
+    }
+#endif
+    take_ack(ack);
     mark(M_ACK);
     ESP_LOGI(TAG, "chat/stream ack: user message %s", s_turn.user_ids[0]);
     cJSON_Delete(root);
@@ -3809,6 +3869,12 @@ static bool stream_end(stream_t *s, bool ok)
             on_chat_ack(s);
         }
         close_stream(s);
+#if MUSE_SIDE_CHAT
+        if (ok && s_turn.acked && *muse_active_session() && !s_conn.sub_id) {
+            s_conn.retried_subscription = true;
+            if (!open_subscription()) return false;
+        }
+#endif
         s_turn.chat_id = 0;
         if (!ok) {
 #if CONFIG_MUSE_RESEND_NOTES
@@ -3870,6 +3936,19 @@ static bool on_frame(const DecodedServiceFrame &f)
     case ServiceFrameKind::Response:
         s->status = f.response.status;
         if (f.response.status >= 400) {
+#if MUSE_SIDE_CHAT
+            /* An unknown thread is created by its first message. Subscribe again after its ACK. */
+            if (s->kind == K_SUB && f.response.status == 404 && *muse_active_session()) {
+                close_stream(s);
+                s_conn.sub_id = 0;
+                if (s_conn.retried_subscription) return false;
+                if (s_turn.acked) {
+                    s_conn.retried_subscription = true;
+                    return open_subscription();
+                }
+                return true;
+            }
+#endif
             return on_http_error(s, f.response);
         }
 #if CONFIG_MUSE_REALTIME_VOICE

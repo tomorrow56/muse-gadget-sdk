@@ -3255,6 +3255,14 @@ static bool console_command(char *line, bool whole)
         char *json = heap_caps_malloc(cap, MUSE_BIG_CAPS);
         if (json) {
             muse_ble_status_json(json, cap);
+#if MUSE_SIDE_CHAT
+            char saved[MUSE_SESSION_CAP], route[2 * MUSE_SESSION_CAP + 64];
+            if (muse_saved_session(saved) != ESP_OK) strcpy(saved, "!");
+            snprintf(route, sizeof(route), ",\"chat_session\":\"%s\",\"active_session\":\"%s\"",
+                     saved, muse_active_session());
+#else
+            const char *route = "";
+#endif
 #if CONFIG_MUSE_GOOGLE_TTS
             cJSON *tts = cJSON_CreateObject();
             bool have_tts = tts && cJSON_AddBoolToObject(tts, "enabled", true) &&
@@ -3278,11 +3286,11 @@ static bool console_command(char *line, bool whole)
 #else
             const char *ble_only = "false";
 #endif
-            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s,\"ble_only\":%s,\"replies\":%s%s%s%s}\n",
-                   muse_board->name, CHAT_OVER_SERIAL, json, ble_only, replies, wake_word, tts_key, tts_value);
+            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s,\"ble_only\":%s,\"replies\":%s%s%s%s%s}\n",
+                   muse_board->name, CHAT_OVER_SERIAL, json, ble_only, replies, wake_word, tts_key, tts_value, route);
 #else
-            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s%s%s%s}\n", muse_board->name,
-                   CHAT_OVER_SERIAL, json, wake_word, tts_key, tts_value);
+            printf("@status {\"board\":\"%s\",\"chat\":%s,\"device\":%s%s%s%s%s}\n", muse_board->name,
+                   CHAT_OVER_SERIAL, json, wake_word, tts_key, tts_value, route);
 #endif
 #if CONFIG_MUSE_GOOGLE_TTS
             cJSON_free(tts_json);

@@ -190,6 +190,43 @@ static void load_text_size(void)
     }
 }
 
+#if MUSE_SIDE_CHAT
+/* A session is fixed for the boot, including pending replies and retries. */
+static char active_session[MUSE_SESSION_CAP];
+
+const char *muse_active_session(void) { return active_session; }
+
+static bool valid_session(const char *id)
+{
+    return strlen(id) < MUSE_SESSION_CAP &&
+           strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == strlen(id);
+}
+
+esp_err_t muse_saved_session(char *out)
+{
+    size_t size = MUSE_SESSION_CAP;
+    esp_err_t err;
+    LOCKED({ err = nvs_get_str(s_nvs, "chat_session", out, &size); });
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        out[0] = 0;
+        return ESP_OK;
+    }
+    if (err != ESP_OK) return err;
+    return valid_session(out) ? ESP_OK : ESP_ERR_INVALID_ARG;
+}
+
+esp_err_t muse_save_session(const char *id)
+{
+    if (!valid_session(id)) return ESP_ERR_INVALID_ARG;
+    esp_err_t err;
+    LOCKED({
+        err = nvs_set_str(s_nvs, "chat_session", id);
+        if (err == ESP_OK) err = nvs_commit(s_nvs);
+    });
+    return err;
+}
+#endif
+
 esp_err_t muse_settings_init(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -207,6 +244,12 @@ esp_err_t muse_settings_init(void)
         return err;
     }
 
+#if MUSE_SIDE_CHAT
+    if (muse_saved_session(active_session) != ESP_OK) {
+        /* Block sending on a damaged destination until USB settings are repaired. */
+        strcpy(active_session, "!");
+    }
+#endif
     uint8_t b;
 #if CONFIG_MUSE_MOTION_GESTURES
     if (nvs_get_u8(s_nvs, "lift_wake", &b) == ESP_OK) atomic_store(&s_lift_wake, b != 0);

@@ -88,6 +88,13 @@ typedef enum {
 typedef void (*muse_setting_cb_t)(muse_setting_t what);
 
 esp_err_t muse_settings_init(void);
+#if CONFIG_MUSE_BOARD_SPOTPEAR_ESP32_AI_128 && CONFIG_MUSE_VOICE_SESSION
+#define MUSE_SIDE_CHAT 1
+#define MUSE_SESSION_CAP 65
+const char *muse_active_session(void);
+esp_err_t muse_saved_session(char *out);
+esp_err_t muse_save_session(const char *id);
+#endif
 void muse_settings_set_listener(muse_setting_cb_t cb);
 #if CONFIG_MUSE_AVATAR_SYNC
 muse_avatar_source_t muse_settings_avatar_source(void);
