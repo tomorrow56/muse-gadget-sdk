@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from test_muse_ptt_ui import FAKE_HEADERS
+from host_sanitizers import sanitizer_flags
+from test_muse_ptt_ui import FAKE_HEADERS, LINK_GC
 ROOT=Path(__file__).resolve().parents[1]
 class TTSVoiceSettings(unittest.TestCase):
     @classmethod
@@ -62,7 +63,7 @@ int main(int argc,char **argv){
 }
 ''')
         cls.binary=out/'test'
-        cmd=shlex.split(os.environ.get('CC','cc'))+['-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-fsanitize=address,undefined','-include',str(ROOT/'tests/host_compat.h'),'-I',str(out),str(out/'test.c'),'-o',str(cls.binary)]
+        cmd=shlex.split(os.environ.get('CC','cc'))+['-std=gnu11','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-ffunction-sections','-fdata-sections',*LINK_GC,*sanitizer_flags(),'-include',str(ROOT/'tests/host_compat.h'),'-I',str(out),str(out/'test.c'),'-o',str(cls.binary)]
         subprocess.run(cmd,check=True)
     def run_case(self,name):subprocess.run([str(self.binary),name],check=True)
     def test_all_four_voices_survive_restart(self):self.run_case('persist')

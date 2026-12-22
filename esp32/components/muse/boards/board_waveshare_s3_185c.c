@@ -43,13 +43,17 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_ui.h"
+#include "muse_input.h"
+#include "muse_touch.h"
 #include "muse_lcd_bands.h"
 #include "muse_mem.h"
 
 #include "esp_lcd_st77916.h"
 #include "esp_lcd_touch_cst816s.h"
 #include "waveshare_s3_185c/st77916_init_185c.h"
+#include "muse_lvgl_hold.h"
 
 static const char *TAG = "board";
 
@@ -281,7 +285,8 @@ static lv_display_t *display_start(lv_indev_t **touch)
         ESP_LOGE(TAG, "cst816");
         return NULL;
     }
-    const esp_lv_adapter_touch_config_t tp_lvgl_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    esp_lv_adapter_touch_config_t tp_lvgl_cfg = ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_tp);
+    tp_lvgl_cfg.callbacks.custom_touch_read = muse_lcd_touch_read;   /* a failed read is no lift */
     *touch = esp_lv_adapter_register_touch(&tp_lvgl_cfg);
     if (!*touch || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
@@ -310,9 +315,9 @@ static void panel_sleep(bool sleep)
 static void display_pause(bool pause)
 {
     if (pause) {
-        esp_lv_adapter_pause(-1);
+        muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, true);   /* bounded, shared with video */
     } else {
-        esp_lv_adapter_resume();
+        muse_lvgl_hold(MUSE_LVGL_HOLD_SCREEN, false);
     }
 }
 
@@ -386,19 +391,21 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
 /* Hold-to-talk on the face tile: a finger held on the avatar for
  * TOUCH_HOLD_MS acts as the talk button. Taps and touches on other tiles
- * (e.g. settings) never trigger talk. Touch state comes from LVGL's input
- * device, which owns the CST816 driver handle; reading the driver here
- * would race LVGL's own reads. */
+ * (e.g. settings) or on a card over the face never trigger talk. Touch
+ * state comes from LVGL's input device, which owns the CST816 driver
+ * handle; reading the driver here would race LVGL's own reads. */
 #define TOUCH_HOLD_MS 500
 
 static unsigned poll_buttons(void)
 {
-    unsigned ev = muse_gpio_button_poll(&s_boot);
+    unsigned boot = muse_gpio_button_poll(&s_boot), ev = 0, face = 0;
 
     static bool tp_down = false;          /* finger currently on screen */
     static bool tp_talking = false;       /* hold threshold reached */
     static TickType_t tp_press_tick = 0;  /* when the current press began */
     static bool tp_on_face = false;       /* press started on the face tile */
+    static bool tp_real = false;          /* every read of this touch so far was the panel's (muse_touch_real) */
+    static bool tp_own = false;           /* the talk it started is the gadget's own (a finger), not injected */
 
     bool pressed = false;
     if (s_touch_indev) {
@@ -410,20 +417,70 @@ static unsigned poll_buttons(void)
         tp_down = true;
         tp_on_face = muse_ui_face_active();
         tp_press_tick = xTaskGetTickCount();
+        muse_input_touch_down();   /* a hold it reports later went down here */
         tp_talking = false;
+        tp_real = muse_touch_real();
     } else if (!pressed && tp_down) {
         /* Release: end the talk if one started. */
-        if (tp_talking) {
-            ev |= MUSE_BTN_TALK_RELEASE;
+        if (tp_talking && tp_own) {
+            face |= MUSE_BTN_TALK_RELEASE;
+        } else if (tp_talking) {
+            muse_input_touch_talk(false);   /* the injected hold's release, the way it went in */
         }
         tp_down = false;
         tp_talking = false;
     } else if (pressed && tp_down && tp_on_face && !tp_talking) {
+        tp_real = tp_real && muse_touch_real();
         /* Still held on the face: start talking once the hold threshold passes. */
-        if ((xTaskGetTickCount() - tp_press_tick) >= pdMS_TO_TICKS(TOUCH_HOLD_MS)) {
-            tp_talking = true;
-            ev |= MUSE_BTN_TALK_PRESS;
+        if (muse_ui_volume_swiping() || muse_ui_swiping() || muse_ui_card_shown()) {
+            /* A volume drag or a swipe owns this touch (the pairing prompt's back gesture), or a card over the face
+             * (on lv_layer_top; the face tile stays active under it) takes it. */
+            tp_on_face = false;
+        } else if ((xTaskGetTickCount() - tp_press_tick) >= pdMS_TO_TICKS(TOUCH_HOLD_MS)) {
+            /* An injected touch (the console's or the Nordic UART's !IN press=) stays injected: never the gadget's
+             * own talk press, which opens a client's start_mic and confirms. It talks through the UI's path, where
+             * an injected press may talk at all (muse_input_talk_ok: test, bench and automation images). */
+            tp_own = tp_real && muse_touch_real();
+            if (tp_own) {
+                tp_talking = true;
+                face |= MUSE_BTN_TALK_PRESS;
+            } else if (muse_input_talk_ok(false)) {
+                tp_talking = true;
+                muse_input_touch_talk(true);
+            } else {
+                tp_on_face = false;   /* a release image: an injected hold never talks */
+            }
         }
+    }
+    /* BOOT and the face's hold both talk, one turn: a press of either hands the turn to it (talk_input lets the held
+     * press go first), and only the one that holds the turn ends it, so the other, let go, ends nothing. */
+    static enum { TALK_NOBODY, TALK_BOOT, TALK_FACE } talk_by;
+    if ((boot & MUSE_BTN_TALK_RELEASE) && talk_by == TALK_BOOT) {
+        ev |= MUSE_BTN_TALK_RELEASE;
+        talk_by = TALK_NOBODY;
+    }
+    if ((face & MUSE_BTN_TALK_RELEASE) && talk_by == TALK_FACE) {
+        ev |= MUSE_BTN_TALK_RELEASE;
+        talk_by = TALK_NOBODY;
+    }
+    /* One talk press a poll, each from its own evidence: BOOT's press in the poll that reports the face's hold comes
+     * at the next poll, from BOOT's own last read up (s_boot.up_seq, untouched while it is held), and takes the turn
+     * then. */
+    static bool boot_due;
+    if (boot & MUSE_BTN_TALK_RELEASE) {
+        boot_due = false;
+    }
+    if (face & MUSE_BTN_TALK_PRESS) {
+        ev |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_HELD;   /* a hold: pairing counts it from its touch-down */
+        talk_by = TALK_FACE;
+        boot_due = boot_due || (boot & MUSE_BTN_TALK_PRESS);
+    } else if ((boot & MUSE_BTN_TALK_PRESS) || boot_due) {
+        if (!(boot & MUSE_BTN_TALK_PRESS)) {
+            muse_input_press_seen_up(s_boot.up_seq);   /* held back a poll: up at its own last read up */
+        }
+        ev |= MUSE_BTN_TALK_PRESS;
+        talk_by = TALK_BOOT;
+        boot_due = false;
     }
     return ev;
 }
@@ -455,7 +512,7 @@ static esp_err_t read_power(muse_power_t *out)
     }
     /* GPIO8 sees the battery through a 200K/100K divider:
      * V_bat = V_adc * (200 + 100) / 100 = V_adc * 3.
-     * Matches the proven xiaozhi/Jarvis AdcBatteryMonitor (200000, 100000). */
+     * Matches xiaozhi-esp32's AdcBatteryMonitor (200000, 100000). */
     out->battery_mv = mv * 3;
     /* Rough Li-ion window: 3.3 V empty, 4.2 V full. Far below empty, no
      * cell is fitted: report no battery rather than 0%. */
@@ -479,6 +536,18 @@ static esp_err_t power_off(void)
     return ESP_FAIL;
 }
 
+/* SAFE mode (muse_board_t.safe_display_off): the backlight off (active high: its PWM's duty 0). */
+static void safe_display_off(void)
+{
+    muse_board_pin_hold(LCD_BL, 0);
+}
+
+/* The SAFE key (muse_board_t.safe_key: the way into and out of SAFE): BOOT (GPIO0), read raw. */
+static bool safe_key(void)
+{
+    return muse_gpio_safe_key(GPIO_NUM_0, true);
+}
+
 static const muse_board_t s_board = {
     .name = "Waveshare ESP32-S3-Touch-LCD-1.85C",
     .width = LCD_RES,
@@ -495,6 +564,7 @@ static const muse_board_t s_board = {
     .display_lock = display_lock,
     .display_unlock = esp_lv_adapter_unlock,
     .set_brightness = set_brightness,
+    .safe_display_off = safe_display_off,
     .panel_sleep = panel_sleep,
     .display_pause = display_pause,
     .audio_init = audio_init,
@@ -503,7 +573,9 @@ static const muse_board_t s_board = {
     .poll_buttons = poll_buttons,
     .wait_buttons = wait_buttons,
     .read_power = read_power,
+    .charged = MUSE_CHARGED_PERCENT,   /* percent fallback: no charge line */
     .power_off = power_off,
+    .safe_key = safe_key,
 };
 
 /* Home Link's app_main starts Muse with this board (main/main.c). */

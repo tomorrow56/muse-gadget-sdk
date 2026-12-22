@@ -30,6 +30,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_pmu.h"
 
 static const char *TAG = "board";
@@ -49,6 +50,17 @@ static esp_err_t init(void)
     return ESP_OK;
 }
 
+/* LVGL's read of the BSP's touch panel (muse_lcd_indev_read: a failed read is
+ * no lift and no release). This BSP keeps the panel's handle to itself, and
+ * its brightness and the panel's draw rounding need its own display start,
+ * so the handle comes from the input device esp_lvgl_port made for it: the
+ * port keeps it first in its context (lvgl_port_touch_ctx_t, the same from
+ * 2.9.0 to 2.9.3, the range this board pins in idf_component.yml). */
+static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    muse_lcd_indev_read(*(esp_lcd_touch_handle_t *)lv_indev_get_driver_data(indev), data);
+}
+
 static lv_display_t *display_start(lv_indev_t **touch)
 {
     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
@@ -61,6 +73,11 @@ static lv_display_t *display_start(lv_indev_t **touch)
     const bsp_display_cfg_t cfg = { .lvgl_port_cfg = port_cfg };
     lv_display_t *disp = bsp_display_start_with_config(&cfg);
     *touch = bsp_display_get_input_dev();
+    if (*touch) {
+        bsp_display_lock(0);
+        lv_indev_set_read_cb(*touch, touch_read);
+        bsp_display_unlock();
+    }
     return disp;
 }
 
@@ -97,17 +114,30 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 static unsigned poll_buttons(void)
 {
     static unsigned tick;
-    unsigned ev = muse_gpio_button_poll(&s_boot);
-    if (tick++ % PMU_KEY_EVERY == 0) {
+    unsigned ev = muse_input_press_seen_for(muse_gpio_button_poll(&s_boot));   /* each key's press its own */
+    if (muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
         unsigned key = muse_pmu_poll_key();
-        ev |= (key & MUSE_PMU_KEY_PRESS ? MUSE_BTN_AUX_PRESS : 0) |
-              (key & MUSE_PMU_KEY_RELEASE ? MUSE_BTN_AUX_RELEASE : 0);
+        ev |= muse_input_press_seen_for((key & MUSE_PMU_KEY_PRESS ? MUSE_BTN_AUX_PRESS : 0) |
+                                        (key & MUSE_PMU_KEY_RELEASE ? MUSE_BTN_AUX_RELEASE : 0));
     }
     return ev;
 }
 
+/* SAFE mode (muse_board_t.safe_display_off): the AMOLED held in reset (it drops its frame and stays dark; no backlight). */
+static void safe_display_off(void)
+{
+    muse_board_pin_hold(BSP_LCD_RST, 0);   /* GPIO11 (its BSP 2.0.0) */
+}
+
+/* The SAFE key (muse_board_t.safe_key: the way into and out of SAFE): BOOT (GPIO9, the talk key), read raw. */
+static bool safe_key(void)
+{
+    return muse_gpio_safe_key(BOOT_GPIO, true);
+}
+
 static const muse_board_t s_board = {
     .name = "Waveshare ESP32-C6-Touch-AMOLED-2.06",
+    .oled = true,   /* self-lit panel: Appearance defaults to Dark */
     .width = BSP_LCD_H_RES,
     .height = BSP_LCD_V_RES,
     .round = false,
@@ -124,11 +154,14 @@ static const muse_board_t s_board = {
     .display_lock = display_lock,
     .display_unlock = bsp_display_unlock,
     .set_brightness = set_brightness,
+    .safe_display_off = safe_display_off,
     .audio_init = audio_init,
     .mic_slot = -1,             /* ES7210 MIC1 and MIC2: mix the two microphones */
     .poll_buttons = poll_buttons,
     .read_power = muse_pmu_read_power,
+    .charged = MUSE_CHARGED_DONE,   /* the AXP2101's charge-done state */
     .power_off = muse_pmu_power_off,
+    .safe_key = safe_key,
 };
 
 /* Home Link's app_main starts Muse with this board (main/main.c). */

@@ -12,11 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from pathlib import Path
 import time
 
 import pytest
 
 from musegadget.muse_turn import AgentStatus, MuseTurn, ReplayScope, Reply, TaskFinished, transcript_text
+
+# protocols/test-vectors/reply-text-v1.json: the ESP32 full and Home Link chats replay the same cases.
+REPLY_TEXT_VECTORS = json.loads((Path(__file__).resolve().parents[2] / "protocols" / "test-vectors"
+                                 / "reply-text-v1.json").read_text())["cases"]
 
 
 def event(name, message_id=None, *, parent=None, session="chat", **payload):
@@ -238,6 +244,73 @@ def test_completed_message_reads_its_own_text_from_a_structured_transcript():
         Reply("r1", "Current answer", "", done=True, bound=True)]
 
 
+def test_a_transcript_only_reply_reads_its_canonical_row():
+    # Muse's canonical transcript rows carry the message id with an "assistant-msg-" prefix.
+    transcript = {"messages": [
+        {"id": "assistant-msg-r0", "role": "assistant", "content": [{"type": "text", "text": "Prior answer"}]},
+        {"id": "assistant-msg-r1", "role": "assistant", "content": [{"type": "text", "text": "Current answer"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "A row with no id"}]},
+    ]}
+    turn = shared_turn()
+    assert turn.feed(event("delta.message_done", "r1", parent="u1", transcript=transcript)) == [
+        Reply("r1", "Current answer", "", done=True, bound=True)]
+
+
+def test_a_transcript_only_reply_named_by_its_canonical_id_reads_its_row():
+    # An event can name its message only by `id`, which then carries the canonical prefix too.
+    transcript = {"messages": [
+        {"id": "assistant-msg-r1", "role": "assistant", "content": [{"type": "text", "text": "Current answer"}]},
+    ]}
+    turn = shared_turn()
+    assert turn.feed(event("delta.message_done", parent="u1", id="assistant-msg-r1", transcript=transcript)) == [
+        Reply("assistant-msg-r1", "Current answer", "", done=True, bound=True)]
+
+
+def test_a_transcript_reply_never_reads_another_messages_text():
+    # Its own row holds only commentary: its public view is empty, never the other row's text in its place.
+    transcript = {"messages": [
+        {"id": "assistant-msg-r0", "role": "assistant", "content": [{"type": "text", "text": "Prior answer"}]},
+        {"id": "assistant-msg-r1", "role": "assistant", "content": [
+            {"type": "text", "recipient": "commentary", "text": "A hidden aside"}]},
+    ]}
+    turn = shared_turn()
+    turn.feed(event("delta.text_append", "r1", parent="u1", text="Streamed"))
+    assert turn.feed(event("delta.message_done", "r1", parent="u1", transcript=transcript)) == [
+        Reply("r1", "", "Streamed", done=True, bound=True)]
+
+
+def test_a_reply_whose_pieces_name_only_itself_and_whose_row_answers_another_request_is_never_taken():
+    # Its piece names only itself (skipped: nothing took the message yet); its canonical row answers another request.
+    turn = shared_turn()
+    turn.feed(event("delta.text_append", "r0", parent="r0", text="Old"))
+    turn.feed({"type": "event", "event": "message.assistant",
+               "payload": {"session_id": "chat", "id": "assistant-msg-r0", "reply_to_message_id": "u0",
+                           "display_text": "Old"}})
+    turn.feed(event("delta.message_done", "r0", display_text="Old"))
+    assert dict(turn.replies) == {}
+
+
+@pytest.mark.parametrize("case", REPLY_TEXT_VECTORS, ids=[case["name"] for case in REPLY_TEXT_VECTORS])
+def test_replies_show_the_shared_reply_text_vectors(case):
+    turn = MuseTurn("chat")
+    turn.acknowledge({"result": {"message_id": "note"}})
+    for item in case["events"]:
+        turn.feed({"type": "event", **item})
+    assert [reply.text for reply in turn.replies.values()] == case["replies"]
+    assert all(reply.done for reply in turn.replies.values())
+
+
+def test_a_transcript_reply_leaves_commentary_out():
+    transcript = {"messages": [{"id": "r1", "role": "assistant", "content": [
+        {"type": "text", "recipient": "Commentary", "text": "A hidden aside"},
+        {"type": "text", "text": ""},
+        {"type": "text", "text": "Final answer"},
+    ]}]}
+    turn = shared_turn()
+    assert turn.feed(event("delta.message_done", "r1", parent="u1", transcript=transcript)) == [
+        Reply("r1", "Final answer", "", done=True, bound=True)]
+
+
 def test_abandoned_reply_counts_as_done():
     turn = shared_turn()
     turn.feed(event("delta.text_append", "r1", parent="u1", text="{broken"))
@@ -405,3 +478,31 @@ def test_side_chat_pending_follow_up_waits_for_the_follow_up_task():
     assert turn.acknowledge(side_ack("u2"), follow_up=True) == [
         Reply("r2", "Answer two", "", done=True, bound=True), TaskFinished()]
     assert turn.complete(turn.last_activity) and turn.settled(turn.last_activity + 1.01)
+
+
+def test_an_unready_row_for_a_done_reply_does_not_answer_a_follow_up():
+    turn = side_turn()
+    turn.expect_follow_up()
+    turn.acknowledge(side_ack("u2"), follow_up=True)
+    turn.feed(event("delta.message_done", "r2", session="side", content="Answer"))
+    assert "u2" in turn._unanswered_follow_up_ids
+    # Not ready yet: as before the reply helper was shared, this answers nothing.
+    turn.feed(event("message.assistant", "r2", parent="u2", session="side",
+                    content="Answer", display_text_ready=False))
+    assert "u2" in turn._unanswered_follow_up_ids
+    turn.feed(event("message.assistant", "r2", parent="u2", session="side", display_text="Answer"))
+    assert "u2" not in turn._unanswered_follow_up_ids
+
+
+def test_a_lone_surrogate_held_before_the_acknowledgement_reads_like_one_after_it():
+    acknowledged_first = MuseTurn("chat")
+    acknowledged_first.acknowledge({"result": {"message_id": "u1"}})
+    assert acknowledged_first.feed(event("delta.text_append", "r1", parent="u1", text="Done \ud83c")) == [
+        Reply("r1", "Done ", "Done ", done=False, bound=True),
+    ]
+
+    held_first = MuseTurn("chat")
+    assert held_first.feed(event("delta.text_append", "r1", parent="u1", text="Done \ud83c")) == []
+    assert held_first.acknowledge({"result": {"message_id": "u1"}}) == [
+        Reply("r1", "Done ", "Done ", done=False, bound=True),
+    ]

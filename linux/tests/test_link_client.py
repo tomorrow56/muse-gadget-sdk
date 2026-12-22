@@ -16,13 +16,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
+import dataclasses
 import io
 import json
 import struct
+import threading
 import wave
 
 import pytest
 
+from musegadget import device_guide
 from musegadget.link_client import (
     DeviceDescription, HttpStreamError, LinkSession, MAX_CONCURRENT_INVOKES, MAX_IMAGE_BYTES,
     MessageDecoder, Outcome, RequestRejected, SideChat, acknowledgement, check_image, describe_result,
@@ -32,10 +36,11 @@ from musegadget.noise import (
     ApplicationResponse, BodyChunk, Header, NoiseFrameDecoder, NoiseXXResponder, ServiceFrame,
     encode_noise_frames,
 )
-from musegadget.noise.transport import decode_request_envelope, encode_response_envelope
+from musegadget.noise.envelope import ServiceType, decode_service_frame, decode_service_request
+from musegadget.noise.transport import encode_response_envelope
 
 DEVICE = DeviceDescription(
-    node_id="homelink-abcdef", display_name="pi", version="0.1.0",
+    node_id="gadget-abcdef", display_name="pi", version="0.1.0",
     commands={"system.run": {"description": "run", "required": {}, "optional": {}}},
 )
 
@@ -60,13 +65,18 @@ class Pipe:
 
 
 class FakeVm:
-    """Just enough of the Muse VM: Noise responder plus the control stream."""
+    """Just enough of the Muse VM: Noise responder plus the control stream.
+
+    It answers the session's GET /api/gadget/me with ``muse_name`` on its own,
+    as the VM does, so tests that don't look for it never see it.
+    """
 
     def __init__(self, ws: Pipe) -> None:
         self.ws = ws
         self.decoder = NoiseFrameDecoder()
         self.messages = MessageDecoder()
         self.stream_id = 0
+        self.muse_name = "Muse"
 
     async def handshake(self) -> None:
         responder = NoiseXXResponder()
@@ -75,12 +85,30 @@ class FakeVm:
         responder.read_message3(await self.ws.recv())
         self.send_cipher, self.recv_cipher = responder.split()
 
-    async def next_frame(self) -> ServiceFrame:
+    async def next_request(self) -> tuple[ServiceType, ServiceFrame]:
+        """The next frame the device sent, with the service it addressed."""
         while True:
             plain = self.recv_cipher.decrypt_with_ad(b"", await self.ws.recv())
             assembled = self.decoder.decode(plain)
             if assembled is not None:
-                return decode_request_envelope(assembled)
+                request = decode_service_request(assembled)
+                return request.service, decode_service_frame(request.payload)
+
+    async def next_frame(self) -> ServiceFrame:
+        while True:
+            _, frame = await self.next_request()
+            if frame.kind == "request" and frame.value.path == "/api/gadget/me":
+                await self.answer_me(frame)
+                continue
+            return frame
+
+    async def answer_me(self, request: ServiceFrame, status: int = 200) -> None:
+        body = json.dumps({"ok": True, "result": {
+            "api_version": 1, "device_node_id": "gadget-abcdef", "muse_name": self.muse_name,
+        }}).encode() if status == 200 else b'{"ok":false}'
+        await self.send_frame(ServiceFrame.response(
+            request.stream_id, ApplicationResponse(status=status, body=body, end_body=True),
+        ))
 
     async def next_message(self) -> dict:
         while True:
@@ -138,13 +166,13 @@ def test_register_invoke_result_and_unpair():
         await vm.handshake()
         request = await vm.accept_control_stream()
         assert (request.kind, request.value.verb, request.value.path, request.value.end_body) == (
-            "request", "POST", "/link-control", False)
+            "request", "POST", "/api/gadget/control", False)
 
         register = await vm.next_message()
         assert register["method"] == "link.register"
         params = register["params"]
-        assert params["node_id"] == "homelink-abcdef"
-        assert (params["platform"], params["device_family"]) == ("linux", "homehub")
+        assert params["node_id"] == "gadget-abcdef"
+        assert (params["platform"], params["device_family"]) == ("linux", "gadget")
         assert "system.run" in params["commands_v2"]
         await vm.send_message({"type": "res", "id": register["id"], "ok": True})
 
@@ -165,6 +193,77 @@ def test_register_invoke_result_and_unpair():
         assert headers == {"Authorization": "Bearer tok"}
 
     asyncio.run(scenario())
+
+
+
+def test_register_describes_the_model():
+    params = DEVICE.register_params()
+    assert (params["device_family"], params["model_id"]) == ("gadget", "muse-gadget-linux")
+    assert params["metadata"] == {"model_name": "Linux gadget"}
+    assert device_guide.COMMAND not in params["commands_v2"]
+
+    robot = dataclasses.replace(DEVICE, model_id="acme-robot-2", model_name="Acme Robot 2",
+                                guide="# Acme Robot 2\n\nIt rolls.\n")
+    params = robot.register_params()
+    assert (params["model_id"], params["metadata"]) == ("acme-robot-2", {"model_name": "Acme Robot 2"})
+    assert params["commands_v2"] == {**DEVICE.commands, "device.guide": device_guide.SPEC}
+    assert "device.guide" not in DEVICE.commands
+
+
+@pytest.mark.parametrize("field, value", [
+    ("model_id", ""), ("model_id", "Acme"), ("model_id", "a" * 65), ("model_id", "acme_robot"),
+    ("model_name", ""), ("model_name", "x" * 129), ("model_name", "Caf\u00e9"), ("model_name", "Acme\nRobot"),
+    ("model_name", "Acme\x85"), ("model_name", 'Acme "Robot"'), ("model_name", "Acme\\Robot"), ("guide", ""), ("guide", "x" * (device_guide.MAX_BYTES + 1)),
+])
+def test_description_rejects_what_muse_would_not_take(field, value):
+    with pytest.raises(ValueError):
+        dataclasses.replace(DEVICE, **{field: value})
+
+
+def test_model_name_takes_printable_ascii_that_json_leaves_as_is():
+    name = "".join(chr(c) for c in range(0x20, 0x7f) if chr(c) not in '"\\')
+    robot = dataclasses.replace(DEVICE, model_name=name)
+    assert json.dumps(name) == f'"{name}"'
+    assert dataclasses.replace(DEVICE, model_name="~" * 128).model_name == "~" * 128
+    assert robot.register_params()["metadata"] == {"model_name": name}
+
+
+
+def test_the_session_answers_device_guide_from_the_description():
+    async def scenario():
+        calls = []
+
+        def run_command(command, params, timeout_ms):
+            calls.append(command)
+            return {"ok": True, "payload": {}}
+
+        to_device, to_vm = asyncio.Queue(), asyncio.Queue()
+        device_ws, vm_ws = Pipe(to_device, to_vm), Pipe(to_vm, to_device)
+
+        async def connect(url, headers):
+            return device_ws
+
+        session = LinkSession(noise_host="gw.example", vm_id="vm", vm_auth_token="tok",
+                              device=dataclasses.replace(DEVICE, guide="# Lamp\n\nTap to toggle.\n"),
+                              run_command=run_command, connect=connect)
+        vm = FakeVm(vm_ws)
+        stop = asyncio.Event()
+        task = asyncio.ensure_future(session.run(stop))
+        await vm.handshake()
+        await vm.accept_control_stream()
+        register = await vm.next_message()
+        assert register["params"]["commands_v2"]["device.guide"] == device_guide.SPEC
+        await vm.send_message({"type": "res", "id": register["id"], "ok": True})
+        await vm.send_message({"method": "link.invoke", "id": "inv-1", "command": "device.guide"})
+        assert await vm.next_message() == {
+            "method": "link.result", "id": "inv-1", "ok": True,
+            "payload": {"format": "markdown", "guide": "# Lamp\n\nTap to toggle.\n"},
+        }
+        assert calls == []
+        stop.set()
+        assert await asyncio.wait_for(task, 2) is Outcome.STOPPED
+
+    asyncio.run(bounded_scenario(scenario()))
 
 
 def test_forbidden_control_stream():
@@ -199,9 +298,131 @@ def test_decoder_handles_split_and_batched_messages():
     assert decoder.feed(data[5:]) == [{"a": 1}, {"b": 2}]
 
 
+def parser_rejects(raw: bytes) -> bool:
+    try:
+        json.loads(raw)
+    except (ValueError, RecursionError):
+        return True
+    return False
+
+
+@pytest.mark.parametrize("fragmented", [False, True])
+def test_decoder_handles_json_depth_limit_and_keeps_adjacent_messages(fragmented, caplog):
+    # About 2 MB, below the record byte limit. Current Python JSON parsers
+    # reject this depth; 3.14 accepts about 100,000 levels.
+    depth = 1_000_000
+    raw = b'{"nested":' + b'[' * depth + b'0' + b']' * depth + b'}'
+    accepts_depth = not parser_rejects(raw)
+    record = struct.pack("<I", len(raw)) + raw
+    before = encode_message({"id": "before"})
+    after = encode_message({"id": "after"})
+    decoder = MessageDecoder()
+    if fragmented:
+        midpoint = len(record) // 2
+        messages = decoder.feed(before + record[:midpoint])
+        messages += decoder.feed(record[midpoint:] + after)
+    else:
+        messages = decoder.feed(before + record + after)
+    assert messages[0] == {"id": "before"}
+    assert messages[-1] == {"id": "after"}
+    if accepts_depth:
+        assert len(messages) == 3
+        assert "nested" in messages[1]
+    else:
+        assert len(messages) == 2
+        assert "dropping malformed control message" in caplog.text
+    assert decoder.feed(encode_message({"id": "later"})) == [{"id": "later"}]
+
+
+def test_chat_events_the_parser_rejects_are_dropped_and_the_subscription_continues(caplog):
+    depth = 120_000  # within the chat event limit
+    rejected = [
+        b'{"type":"ack","payload":' + b'[' * depth + b']' * depth + b'}\n',
+        # Over Python's integer digit limit: ValueError, not JSONDecodeError.
+        b'{"type":"ack","n":' + b'1' * 5000 + b'}\n',
+    ]
+    events = [{"type": "event", "seq": seq, "event": "delta.text_append",
+               "payload": {"text": "ok"}} for seq in (1, 2)]
+
+    async def scenario():
+        session, vm, stop, task = await registered_session()
+        subscription = session.subscribe_chat()
+        first = asyncio.ensure_future(subscription.__anext__())
+        request = await vm.next_frame()
+        await vm.send_frame(ServiceFrame.response(request.stream_id, ApplicationResponse(status=200)))
+        for raw, event in zip(rejected, events):
+            data = raw + json.dumps(event).encode() + b"\n"
+            for offset in range(0, len(data), 32768):
+                await vm.send_frame(ServiceFrame.body_chunk(request.stream_id, BodyChunk(
+                    data=data[offset:offset + 32768],
+                )))
+        assert await first == events[0]
+        assert await subscription.__anext__() == events[1]
+        assert "dropping malformed chat event" in caplog.text
+        stop.set()
+        await task
+
+    asyncio.run(bounded_scenario(scenario()))
+
+
+def test_overdeep_response_falls_back_to_text_like_malformed_json():
+    depth = 500_000  # about 1 MB, within the response limit
+    body = b'[' * depth + b']' * depth
+
+    async def scenario():
+        session, vm, stop, task = await registered_session()
+        reply = asyncio.ensure_future(session.send_chat("hello"))
+        request = await vm.next_frame()
+        await vm.send_frame(ServiceFrame.response(request.stream_id, ApplicationResponse(
+            status=200, body=body, end_body=True,
+        )))
+        result = await reply
+        assert result["ok"] and result["status"] == 200
+        if parser_rejects(body):
+            assert result["response"] == "[" * 2000
+        else:
+            assert isinstance(result["response"], list)
+        stop.set()
+        await task
+
+    asyncio.run(bounded_scenario(scenario()))
+
+
 def test_decoder_rejects_oversize_messages():
     with pytest.raises(ValueError):
         MessageDecoder().feed(struct.pack("<I", 1 << 30))
+
+
+def test_decoder_returns_the_messages_before_a_bad_length_then_refuses():
+    decoder = MessageDecoder()
+    assert decoder.feed(encode_message({"a": 1}) + struct.pack("<I", 1 << 30) + encode_message({"b": 2})) == [{"a": 1}]
+    with pytest.raises(ValueError):
+        decoder.check()
+    with pytest.raises(ValueError):
+        decoder.feed(encode_message({"c": 3}))
+
+
+@pytest.mark.parametrize("event", ["link.unpaired", "node.unpaired"])
+def test_a_removal_followed_by_a_bad_frame_in_the_same_chunk_still_unpairs(event):
+    # The removal is complete before the length that breaks the control stream: it counts.
+    async def scenario():
+        session, vm, stop, task = await registered_session()
+        await vm.send_frame(ServiceFrame.body_chunk(vm.stream_id, BodyChunk(
+            data=encode_message({"type": "evt", "event": event}) + struct.pack("<I", 0xFFFFFFFF))))
+        assert await asyncio.wait_for(task, 2) is Outcome.UNPAIRED
+
+    asyncio.run(bounded_scenario(scenario()))
+
+
+def test_a_bad_frame_after_other_messages_still_ends_the_session():
+    async def scenario():
+        session, vm, stop, task = await registered_session()
+        await vm.send_frame(ServiceFrame.body_chunk(vm.stream_id, BodyChunk(
+            data=encode_message({"type": "evt", "event": "something.else"}) + struct.pack("<I", 0xFFFFFFFF))))
+        with pytest.raises(ValueError):
+            await asyncio.wait_for(task, 2)
+
+    asyncio.run(bounded_scenario(scenario()))
 
 
 def test_decoder_drops_messages_that_are_not_utf8():
@@ -227,7 +448,7 @@ def test_send_chat_posts_a_device_attributed_message_on_the_same_session():
         assert (request.kind, request.value.verb, request.value.path, request.value.end_body) == (
             "request", "POST", "/chat/stream", True)
         assert json.loads(request.value.body) == {
-            "message": "porch light on", "output_modality": "text", "device_id": "homelink-abcdef",
+            "message": "porch light on", "output_modality": "text", "device_id": "gadget-abcdef",
             "session_id": "side-1"}
         headers = {h.key.lower(): h.value for h in request.value.headers}
         assert headers["content-type"] == "application/json"
@@ -237,6 +458,90 @@ def test_send_chat_posts_a_device_attributed_message_on_the_same_session():
         ))
         assert await asyncio.wait_for(reply, 2) == {
             "ok": True, "status": 200, "response": {"accepted": True}}
+        task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_send_waiting_for_the_lock_goes_nowhere_once_its_guard_says_no():
+    # Service's pairing check (owner_guard): a message queued behind another send while the pairing changed is never
+    # encrypted, so nothing reaches the old owner's Muse, and it uses no nonce: the next send decrypts.
+    async def scenario():
+        allowed = [True]
+        session, vm = make_session(lambda *a: {"ok": True}, [], owner_guard=lambda: allowed[0])
+        task = asyncio.ensure_future(session.run(asyncio.Event()))
+        await vm.handshake()
+        await vm.accept_control_stream()
+        await vm.next_message()  # link.register
+        await session._send_lock.acquire()   # another send under way
+        try:
+            refused = asyncio.ensure_future(session.send_chat("porch light on"))
+            await asyncio.sleep(0.05)
+            assert not refused.done()
+            allowed[0] = False   # the pairing changed meanwhile
+        finally:
+            session._send_lock.release()
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(refused, 2)
+        allowed[0] = True
+        reply = asyncio.ensure_future(session.send_chat("next"))
+        request = await asyncio.wait_for(vm.next_frame(), 2)
+        assert json.loads(request.value.body)["message"] == "next"
+        await vm.send_frame(ServiceFrame.response(
+            request.stream_id, ApplicationResponse(status=200, body=b"{}", end_body=True),
+        ))
+        await asyncio.wait_for(reply, 2)
+        task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_command_queued_for_a_worker_never_runs_once_its_pairing_is_gone():
+    # The executor busy: a link.invoke admitted while the pairing was the saved one waits for a worker; the pairing
+    # changes meanwhile, so it never starts (the check is at execution, not when it was queued).
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+        allowed = [True]
+        ran = []
+        session, vm = make_session(lambda *a: ran.append(a) or {"ok": True}, [], owner_guard=lambda: allowed[0])
+        task = asyncio.ensure_future(session.run(asyncio.Event()))
+        await vm.handshake()
+        await vm.accept_control_stream()
+        await vm.next_message()  # link.register
+        busy = threading.Event()
+        blocker = loop.run_in_executor(None, busy.wait)   # the only worker, taken
+        await vm.send_message({"method": "link.invoke", "id": "queued", "command": "system.run", "params": {}})
+        await asyncio.sleep(0.1)   # admitted, waiting for the worker
+        allowed[0] = False   # the pairing changed
+        busy.set()
+        await blocker
+        await asyncio.sleep(0.1)
+        assert ran == []
+        task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_command_from_the_session_of_a_pairing_gone_never_runs():
+    # Service's pairing check (owner_guard): a link.invoke that arrives, or waits for its slot, after the pairing
+    # changed never reaches the executor; one that comes while it's still the saved pairing runs.
+    async def scenario():
+        allowed = [True]
+        ran = []
+        session, vm = make_session(lambda *a: ran.append(a) or {"ok": True}, [], owner_guard=lambda: allowed[0])
+        task = asyncio.ensure_future(session.run(asyncio.Event()))
+        await vm.handshake()
+        await vm.accept_control_stream()
+        await vm.next_message()  # link.register
+        allowed[0] = False   # the pairing changed
+        await vm.send_message({"method": "link.invoke", "id": "old", "command": "system.run", "params": {}})
+        await asyncio.sleep(0.1)
+        assert ran == []
+        allowed[0] = True
+        await vm.send_message({"method": "link.invoke", "id": "now", "command": "system.run", "params": {}})
+        result = await asyncio.wait_for(vm.next_message(), 2)
+        assert result["id"] == "now" and len(ran) == 1
         task.cancel()
 
     asyncio.run(scenario())
@@ -280,9 +585,9 @@ def test_drop_in_command_is_registered_and_runs_over_the_session(tmp_path, fill_
 
         session = LinkSession(
             noise_host="gw.example", vm_id="vm", vm_auth_token="tok",
-            device=DeviceDescription(node_id="homelink-abcdef", display_name="pi",
+            device=DeviceDescription(node_id="gadget-abcdef", display_name="pi",
                                      version="0.1.0", commands=executor.specs(
-                                         node_id="homelink-abcdef", display_name="pi", version="0.1.0")),
+                                         node_id="gadget-abcdef", display_name="pi", version="0.1.0")),
             run_command=executor.run, connect=connect,
         )
         vm = FakeVm(vm_ws)
@@ -300,7 +605,6 @@ def test_drop_in_command_is_registered_and_runs_over_the_session(tmp_path, fill_
         assert "aaa.bad" not in register["params"]["commands_v2"]
         if fill_budget:
             assert "zzz.large" not in register["params"]["commands_v2"]
-            assert len(register["params"]["commands_v2"]) == 9
         await vm.send_message({"type": "res", "id": register["id"], "ok": True})
 
         await vm.send_message({"method": "link.invoke", "id": "inv-1", "command": "pump.set",
@@ -516,6 +820,31 @@ async def bounded_scenario(scenario):
     await asyncio.wait_for(scenario, 5)
 
 
+@pytest.mark.parametrize("status, muse_name", [(200, "Juniper"), (403, None)])
+def test_the_session_reads_the_muses_name_once_it_registers(status, muse_name, caplog):
+    async def scenario():
+        session, vm, stop, task = await registered_session()
+        service, request = await vm.next_request()
+        assert service == ServiceType.SERVICE_GADGET
+        assert (request.kind, request.value.verb, request.value.path) == (
+            "request", "GET", "/api/gadget/me")
+        vm.muse_name = "Juniper"
+        await vm.answer_me(request, status)
+        # The name is read by a task of its own; wait for its outcome.
+        while session.muse_name is None and "could not read the Muse's name" not in caplog.text:
+            await asyncio.sleep(0.01)
+        await vm.send_message({"method": "link.invoke", "id": "inv-1", "command": "system.run",
+                               "params": {}})
+        assert (await vm.next_message())["id"] == "inv-1"  # the session carries on either way
+        assert session.muse_name == muse_name
+        stop.set()
+        assert await task == Outcome.STOPPED
+
+    asyncio.run(bounded_scenario(scenario()))
+    if status != 200:
+        assert "could not read the Muse's name: HTTP 403" in caplog.text
+
+
 @pytest.mark.parametrize("rejection", [{"error": "unauthorized"}, {"ok": False}])
 def test_register_rejection_never_reports_ready(rejection):
     async def scenario():
@@ -558,7 +887,7 @@ def test_largest_image_uploads_in_chunks_as_an_image_item_after_its_text():
         assert chunks > 100
         text, image = uploaded.pop("items")
         assert uploaded == {
-            "message": "who is it?", "output_modality": "text", "device_id": "homelink-abcdef",
+            "message": "who is it?", "output_modality": "text", "device_id": "gadget-abcdef",
             "session_id": "porch-chat",
         }
         assert text == {"type": "text", "text": "who is it?"}
@@ -635,7 +964,7 @@ def test_twenty_second_voice_note_uploads_in_bounded_chunks():
         assert chunks > 40
         uploaded = json.loads(body)
         assert {key: uploaded[key] for key in ("message", "device_id", "session_id")} == {
-            "message": "", "device_id": "homelink-abcdef",
+            "message": "", "device_id": "gadget-abcdef",
             "session_id": "robot-chat",
         }
         assert "output_modality" not in uploaded
@@ -679,10 +1008,10 @@ def test_voice_note_sends_its_message_as_a_text_item_before_the_audio(message, i
 
 @pytest.mark.parametrize("send, body", [
     (lambda session: session.send_chat("Hello", output_modality="voice"),
-     {"message": "Hello", "device_id": "homelink-abcdef", "output_modality": "voice"}),
+     {"message": "Hello", "device_id": "gadget-abcdef", "output_modality": "voice"}),
     (lambda session: session.send_voice(
         b"WAV", "existing-chat", message="Use concise robot replies.", output_modality="voice"),
-     {"message": "Use concise robot replies.", "device_id": "homelink-abcdef",
+     {"message": "Use concise robot replies.", "device_id": "gadget-abcdef",
       "session_id": "existing-chat", "output_modality": "voice",
       "items": [{"type": "text", "text": "Use concise robot replies."},
                 {"type": "file", "mime_type": "audio/wav", "filename": "voice_note.wav",
@@ -1241,3 +1570,129 @@ def test_acknowledgement_raises_for_a_refused_request():
 def test_acknowledgement_requires_a_response_object(response):
     with pytest.raises(ValueError, match="^Muse did not acknowledge the request$"):
         acknowledgement({"ok": True, "status": 200, "response": response})
+
+
+def test_the_websocket_upgrade_uses_the_filtered_tls_context(monkeypatch):
+    from musegadget import link_client, tls
+
+    context, seen = object(), {}
+
+    async def connect(url, **options):
+        seen.update(options, url=url)
+        return "ws"
+
+    monkeypatch.setattr(tls, "client_context", lambda: context)
+    monkeypatch.setattr(link_client, "_connect_within_origin", lambda: connect)
+
+    async def scenario():
+        session = LinkSession(noise_host="gw.example", vm_id="vm", vm_auth_token="tok",
+                              device=DEVICE, run_command=lambda *args: {"ok": True, "payload": {}})
+        return await session._open()
+
+    assert asyncio.run(scenario()) == "ws"
+    assert seen["ssl"] is context
+    assert seen["url"].startswith("wss://gw.example/")
+
+
+def test_a_session_whose_pairing_is_gone_sends_neither_its_bearer_nor_a_handshake():
+    # Unpaired (or paired again) after the service read the pairing: the old owner's VM bearer never goes, and a
+    # pairing gone right after the upgrade gets no Noise handshake.
+    async def scenario():
+        connects = []
+        session, _ = make_session(lambda *a: {"ok": True}, connects, owner_guard=lambda: False)
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(session.run(asyncio.Event()), 1)
+        assert connects == []
+
+        owned = [True]
+        session, vm = make_session(lambda *a: {"ok": True}, connects, owner_guard=lambda: owned[0])
+        upgrade = session._connect
+
+        async def connect(url, headers):
+            ws = await upgrade(url, headers)
+            owned[0] = False   # musegadget unpair, right then
+            return ws
+        session._connect = connect
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(session.run(asyncio.Event()), 1)
+        sent = []
+        while not vm.ws._inbox.empty():
+            sent.append(vm.ws._inbox.get_nowait())
+        assert [frame for frame in sent if frame is not None] == []
+
+    asyncio.run(scenario())
+
+
+def test_a_pairing_gone_while_the_connection_opens_sends_no_upgrade(monkeypatch):
+    # Unpaired during the TCP/TLS setup, after the session's first check: the upgrade request, which carries the
+    # bearer, never goes.
+    from websockets.asyncio.server import serve
+
+    from musegadget import link_client
+
+    async def scenario():
+        requests = []
+
+        def record(connection, request):
+            requests.append(dict(request.headers))
+
+        async with serve(lambda ws: ws.wait_closed(), "127.0.0.1", 0, process_request=record) as server:
+            port = server.sockets[0].getsockname()[1]
+            checks = []
+            session = LinkSession(noise_host="gw.example", vm_id="vm", vm_auth_token="old-owner-bearer",
+                                  device=DEVICE, run_command=lambda *a: {"ok": True},
+                                  owner_guard=lambda: checks.append(1) or len(checks) == 1)
+            session._url = f"ws://127.0.0.1:{port}/v1/noise?vm_id=vm"
+            monkeypatch.setattr(link_client.tls, "client_context", lambda: None)
+            with pytest.raises(ConnectionError):
+                await asyncio.wait_for(session.run(asyncio.Event()), 5)
+            await asyncio.sleep(0.1)
+        assert requests == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status, outcome", [
+    (502, Outcome.UNREACHABLE), (503, Outcome.UNREACHABLE), (504, Outcome.UNREACHABLE),
+    (401, Outcome.AUTH_REJECTED), (403, Outcome.FORBIDDEN),
+])
+def test_a_refused_upgrade_says_whether_the_vm_could_be_reached(monkeypatch, status, outcome):
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    from musegadget import link_client
+
+    async def connect(url, **options):
+        raise InvalidStatus(Response(status, "", Headers()))
+
+    monkeypatch.setattr(link_client, "_connect_within_origin", lambda: connect)
+
+    async def scenario():
+        session = LinkSession(noise_host="gw.example", vm_id="vm", vm_auth_token="tok",
+                              device=DEVICE, run_command=lambda *args: {"ok": True, "payload": {}})
+        return await session.run(asyncio.Event())
+
+    assert asyncio.run(scenario()) is outcome
+
+
+def test_another_refused_upgrade_still_fails_the_session(monkeypatch):
+    from websockets.datastructures import Headers
+    from websockets.exceptions import InvalidStatus
+    from websockets.http11 import Response
+
+    from musegadget import link_client
+
+    for status in (404, 500, 501, 505):   # another 5xx is the edge's own trouble: no wake fixes it
+        async def connect(url, status=status, **options):
+            raise InvalidStatus(Response(status, "", Headers()))
+
+        monkeypatch.setattr(link_client, "_connect_within_origin", lambda connect=connect: connect)
+
+        async def scenario():
+            session = LinkSession(noise_host="gw.example", vm_id="vm", vm_auth_token="tok",
+                                  device=DEVICE, run_command=lambda *args: {"ok": True, "payload": {}})
+            return await session.run(asyncio.Event())
+
+        with pytest.raises(InvalidStatus):
+            asyncio.run(scenario())

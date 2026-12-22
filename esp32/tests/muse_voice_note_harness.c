@@ -34,9 +34,9 @@
 #define GUARD_BYTE 0xa5
 
 /* muse_chat_text.c's captions page to the screen; nothing here pages. */
-void muse_state_page(bool cjk, int *cols, int *lines)
+void muse_state_page(const char *text, int *cols, int *lines)
 {
-    (void)cjk;
+    (void)text;
     *cols = 16;
     *lines = 2;
 }
@@ -88,7 +88,7 @@ static int base64_records(const uint8_t *in, size_t len)
         }
         memcpy(src, in + at, n);
         memset(out, GUARD_BYTE, want + GUARD);
-        size_t ret = muse_hatch_base64(src, n, out);
+        size_t ret = muse_chat_base64(src, n, out);
         put_le32((uint32_t)ret);
         fwrite(out, 1, want + GUARD, stdout);
         free(src);
@@ -100,18 +100,23 @@ static int base64_records(const uint8_t *in, size_t len)
 
 static int body(const uint8_t *pcm, size_t n)
 {
-    size_t wav_len = MUSE_HATCH_WAV_HEADER + n;
+    size_t wav_len = MUSE_CHAT_WAV_HEADER + n;
     uint8_t *wav = malloc(wav_len);
     char *b64 = malloc((wav_len + 2) / 3 * 4);
     if (!wav || !b64) {
         return 2;
     }
-    muse_hatch_wav_header(wav, 16000);
-    memcpy(wav + MUSE_HATCH_WAV_HEADER, pcm, n);
-    size_t b64_len = muse_hatch_base64(wav, wav_len, b64);
-    fputs(MUSE_HATCH_NOTE_HEAD, stdout);
+    muse_chat_wav_header(wav, 16000);
+    memcpy(wav + MUSE_CHAT_WAV_HEADER, pcm, n);
+    size_t b64_len = muse_chat_base64(wav, wav_len, b64);
+    char head[MUSE_NOTE_HEAD_MAX];
+    size_t head_len = muse_note_head(head, sizeof(head), "gadget-0a1b2c");
+    if (!head_len) {
+        return 2;
+    }
+    fwrite(head, 1, head_len, stdout);
     fwrite(b64, 1, b64_len, stdout);
-    fputs(MUSE_HATCH_NOTE_TAIL, stdout);
+    fputs(MUSE_CHAT_NOTE_TAIL, stdout);
     free(wav);
     free(b64);
     return 0;
@@ -120,8 +125,8 @@ static int body(const uint8_t *pcm, size_t n)
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "header")) {
-        uint8_t h[MUSE_HATCH_WAV_HEADER];
-        muse_hatch_wav_header(h, (uint32_t)strtoul(argv[2], NULL, 10));
+        uint8_t h[MUSE_CHAT_WAV_HEADER];
+        muse_chat_wav_header(h, (uint32_t)strtoul(argv[2], NULL, 10));
         fwrite(h, 1, sizeof(h), stdout);
         return 0;
     }

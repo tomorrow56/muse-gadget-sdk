@@ -7,9 +7,11 @@ import shlex
 import subprocess
 import tempfile
 import unittest
+from host_cjson import cjson_dir, require_cjson
+from host_sanitizers import sanitizer_flags
 
 ROOT = Path(__file__).resolve().parents[1]
-JSON = Path(os.environ.get("CJSON_SOURCE_DIR", ROOT / "managed_components/espressif__cjson/cJSON"))
+
 
 class GoogleTTS(unittest.TestCase):
     @classmethod
@@ -17,6 +19,7 @@ class GoogleTTS(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         out = Path(cls.tmp.name)
+        json_source = require_cjson(cjson_dir())
         fake = r'''#pragma once
 #include <atomic>
 #include <cstdint>
@@ -43,6 +46,10 @@ static void log_fake(const char *, const char *, ...) {}
 static const char *esp_err_to_name(int) { return "fake"; }
 static const char *selected_voice = "ja-JP-Wavenet-B";
 extern "C" const char *muse_settings_tts_voice() { return selected_voice; }
+static bool speaker = true;
+static int volume = 70;
+extern "C" bool muse_settings_speaker_on() { return speaker; }
+extern "C" int muse_settings_volume() { return volume; }
 static int64_t clock_us;
 static int64_t esp_timer_get_time() { return clock_us; }
 static void *heap_caps_malloc(size_t n, int) { return malloc(n); }
@@ -100,6 +107,8 @@ static void vTaskDeleteWithCaps(void *) {}
         harness=r'''
 #include "fake.h"
 #include "muse_google_tts.cpp"
+static const muse_tts_provider_t *provider;
+extern "C" void muse_tts_set_provider(const muse_tts_provider_t *p) { provider = p; }
 static void reset() {
  muse_google_tts_cancel();
  response=R"({"audioContent":"SUQz"})";
@@ -134,24 +143,36 @@ int main(int argc,char **argv) {
   muse_google_tts_cancel();assert(s_job && !s_job->done);
   assert(!muse_google_tts_start("new"));task_body(task_arg);
   assert(muse_google_tts_start("new"));task_body(task_arg);
-  uint8_t bytes[4]={};bool done,ok;
-  assert(muse_google_tts_read(bytes,1,&done,&ok)==1 && !done && ok && bytes[0]=='I');
-  assert(muse_google_tts_read(bytes+1,3,&done,&ok)==2 && done && ok && !s_job);
+  uint8_t bytes[4]={};
+  assert(muse_google_tts_state()==MUSE_TTS_DONE);
+  assert(muse_google_tts_read(bytes,1)==1 && bytes[0]=='I');
+  assert(muse_google_tts_state()==MUSE_TTS_DONE);
+  assert(muse_google_tts_read(bytes+1,3)==2 && !s_job);
+  assert(muse_google_tts_read(bytes,4)==0 && muse_google_tts_state()==MUSE_TTS_IDLE);
   assert(!memcmp(bytes,"ID3",3));
  } else if(test=="allocation") {
   task_fail=true;assert(!muse_google_tts_start("text") && !s_job);
   task_fail=false;create_fail=true;assert(muse_google_tts_start("text"));task_body(task_arg);
-  uint8_t bytes[4];bool done,ok;assert(!muse_google_tts_read(bytes,4,&done,&ok) && done && !ok && !s_job);
+  uint8_t bytes[4];assert(muse_google_tts_state()==MUSE_TTS_FAILED);
+  assert(!muse_google_tts_read(bytes,4) && !s_job);
   assert(!muse_google_tts_start(""));std::string long_text(TEXT_MAX,'x');assert(!muse_google_tts_start(long_text.c_str()));
+ } else if(test=="register") {
+  muse_google_tts_register();
+  assert(provider && provider->state()==MUSE_TTS_IDLE);
+  speaker=false;assert(!provider->start("muted"));
+  speaker=true;volume=0;assert(!provider->start("muted"));
+  volume=70;assert(provider->start("audible") && provider->state()==MUSE_TTS_RUNNING);
+  provider->cancel();assert(provider->state()==MUSE_TTS_IDLE);
+  task_body(task_arg);provider->cancel();
  } else { assert(false); }
  muse_google_tts_cancel();assert(!s_job);
 }
 '''
         (out / "test.cpp").write_text(harness)
         cc=shlex.split(os.environ.get("CC","cc"));cxx=shlex.split(os.environ.get("CXX","c++"))
-        subprocess.run(cc+["-I",str(JSON),"-c",str(JSON/"cJSON.c"),"-o",str(out/"json.o")],check=True)
+        subprocess.run(cc+["-I",str(json_source),"-c",str(json_source/"cJSON.c"),"-o",str(out/"json.o")],check=True)
         cls.binary=out/"test"
-        subprocess.run(cxx+["-std=c++17","-Wall","-Wextra","-Werror","-fsanitize=address,undefined","-I",str(out),"-I",str(JSON),"-I",str(ROOT/"components/muse"),str(out/"test.cpp"),str(out/"json.o"),"-o",str(cls.binary)],check=True)
+        subprocess.run(cxx+["-std=c++17","-Wall","-Wextra","-Werror",*sanitizer_flags(),"-I",str(out),"-I",str(json_source),"-I",str(ROOT/"components/muse"),str(out/"test.cpp"),str(out/"json.o"),"-o",str(cls.binary)],check=True)
 
     def run_case(self, name):
         subprocess.run([str(self.binary), name], check=True)
@@ -161,3 +182,4 @@ int main(int argc,char **argv) {
     def test_deadline_and_cancellation(self): self.run_case("deadline")
     def test_cancelled_worker_cannot_write_new_turn(self): self.run_case("ownership")
     def test_task_and_transport_allocation_failures(self): self.run_case("allocation")
+    def test_provider_registration_and_mute(self): self.run_case("register")

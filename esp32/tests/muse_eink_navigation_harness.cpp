@@ -87,6 +87,7 @@ static void muse_settings_set_wifi(const char *ssid, const char *pass) {
     saved_pass = pass;
 }
 #include "navigation_settings.inc"
+#include "../simulator/include/mbedtls/platform_util.h"   /* text_ready's wipe, as the simulator has it */
 #include "navigation_handlers.inc"
 #include "navigation_input.inc"
 static int ap_actions, key_actions;
@@ -179,6 +180,11 @@ static void navigation_test(const std::string &name) {
     } else if (name == "explicit_back") {
         select_ap({},nullptr); select_ap({},nullptr);
         assert(s_text_back == WIFI);
+        assert(settings_back() && s_page == WIFI);
+    } else if (name == "proxy_back") {
+        show(PROXY);
+        open_text("Proxy server", "proxy.example", false, 127, "Host", on_wifi_pass, PROXY);
+        assert(settings_back() && s_page == PROXY);
         assert(settings_back() && s_page == WIFI);
     } else if (name == "ssid_password_chain") {
         open_text("Other network", "test-ap", false, MUSE_SSID_MAX, "Network name", on_other_ssid, WIFI);

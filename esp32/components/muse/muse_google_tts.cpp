@@ -4,6 +4,7 @@
  */
 
 #include "muse_google_tts.h"
+#include "muse_tts.h"
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -149,16 +150,17 @@ static void release_job(void)
     delete s_job;
     s_job = nullptr;
 }
-void muse_google_tts_cancel(void)
+static void muse_google_tts_cancel(void)
 {
     if (s_job) {
         s_job->cancel.store(true);
         if (s_job->done.load(std::memory_order_acquire)) release_job();
     }
 }
-bool muse_google_tts_start(const char *text)
+static bool muse_google_tts_start(const char *text)
 {
     muse_google_tts_cancel();
+    if (!muse_settings_speaker_on() || muse_settings_volume() == 0) return false;
     if (s_job || !text || !*text || strlen(text) >= TEXT_MAX || !CONFIG_MUSE_GOOGLE_TTS_API_KEY[0]) {
         return false;
     }
@@ -182,19 +184,38 @@ bool muse_google_tts_start(const char *text)
     }
     return true;
 }
-size_t muse_google_tts_read(uint8_t *out, size_t cap, bool *done, bool *ok)
+static muse_tts_state_t muse_google_tts_state(void)
 {
-    *done = *ok = false;
-    if (!s_job || !s_job->done.load(std::memory_order_acquire)) return 0;
-    *ok = s_job->audio && !s_job->cancel.load();
-    size_t n = *ok ? s_job->len - s_job->pos : 0;
+    if (!s_job || s_job->cancel.load()) return MUSE_TTS_IDLE;
+    if (!s_job->done.load(std::memory_order_acquire)) return MUSE_TTS_RUNNING;
+    return s_job->audio ? MUSE_TTS_DONE : MUSE_TTS_FAILED;
+}
+
+static size_t muse_google_tts_read(uint8_t *out, size_t cap)
+{
+    muse_tts_state_t state = muse_google_tts_state();
+    if (state == MUSE_TTS_FAILED) release_job();
+    if (state != MUSE_TTS_DONE) return 0;
+
+    size_t n = s_job->len - s_job->pos;
     if (n > cap) n = cap;
     if (n) memcpy(out, s_job->audio + s_job->pos, n);
     s_job->pos += n;
-    *done = !*ok || s_job->pos == s_job->len;
-    if (*done) release_job();
+    if (s_job->pos == s_job->len) release_job();
     return n;
 }
+
+void muse_google_tts_register(void)
+{
+    static const muse_tts_provider_t provider = {
+        .start = muse_google_tts_start,
+        .read = muse_google_tts_read,
+        .state = muse_google_tts_state,
+        .cancel = muse_google_tts_cancel,
+    };
+    muse_tts_set_provider(&provider);
+}
+
 uint8_t *muse_google_tts_fetch_test(size_t *len)
 {
     return fetch("こんにちは。ミューズの音声読み上げテストです。", nullptr, len);

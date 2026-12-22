@@ -24,8 +24,15 @@
 // the refresh, so photos keep their tones and the inks themselves stay exact.
 
 #include "led_status.h"
+#include "daily_wake.h"
+#include "link_pairing.h"
+#include "muse_bootguard.h"
 #include "epd_panel.h"
 #include "sdkconfig.h"
+#if CONFIG_HOMEHUB_DAILY_WAKE
+#include "config_store.h"
+#include "daily_wake_core.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -221,6 +228,46 @@ static void dither_color(const uint16_t *rgb, uint8_t *codes, int w, int h, int1
     }
 }
 
+// Seeed_GFX2 UC8179 gray mode uses two 1-bit data planes. Dither the
+// 8-bit canvas to four levels, then pack each plane MSB-first.
+static void dither_gray4_planes(const uint8_t *gray, uint8_t *old_plane, uint8_t *new_plane,
+                                int w, int h, int16_t *err) {
+    int16_t *cur = err, *next = err + w + 2;
+    memset(err, 0, 2 * (size_t)(w + 2) * sizeof(*err));
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = gray + (size_t)y * w;
+        uint8_t *old_row = old_plane + (size_t)y * (w / 8);
+        uint8_t *new_row = new_plane + (size_t)y * (w / 8);
+        memset(next, 0, (size_t)(w + 2) * sizeof(*next));
+        for (int x = 0; x < w; x += 8) {
+            uint8_t old_byte = 0, new_byte = 0;
+            for (int k = 0; k < 8; k++) {
+                int i = x + k;
+                int v = row[i] + cur[i + 1];
+                int level = (v + 42) / 85;
+                if (level < 0) level = 0;
+                if (level > 3) level = 3;
+                int e = v - level * 85;
+                cur[i + 2] += (int16_t)(e * 7 / 16);
+                next[i] += (int16_t)(e * 3 / 16);
+                next[i + 1] += (int16_t)(e * 5 / 16);
+                next[i + 2] += (int16_t)(e / 16);
+                // E1001 hardware test: plane code 00 shows white and 11
+                // shows black. Invert the nominal 0=black..3=white level.
+                int panel_level = 3 - level;
+                old_byte = (uint8_t)(old_byte << 1 | (panel_level & 1));
+                new_byte = (uint8_t)(new_byte << 1 | (panel_level >> 1));
+            }
+            old_row[x / 8] = old_byte;
+            new_row[x / 8] = new_byte;
+        }
+        int16_t *tmp = cur;
+        cur = next;
+        next = tmp;
+    }
+}
+
+
 // ---- Panel state ------------------------------------------------------------
 
 static const epd_panel_t *s_panel;
@@ -240,6 +287,7 @@ static uint8_t *s_canvas;   // what is being drawn (gray or RGB565)
 static size_t s_canvas_bytes;
 static uint8_t *s_frame;    // s_canvas dithered, about to be shown
 static uint8_t *s_gray4_frame;
+static uint8_t *s_gray4_old;
 static uint8_t *s_shown;    // what the panel shows (mono panels only)
 static int16_t *s_err;      // dithering error rows
 static bool s_ready;
@@ -249,13 +297,26 @@ static int s_fast_refreshes = FULL_REFRESH_EVERY;
 
 static SemaphoreHandle_t s_lock;
 static bool s_image_mode;
+// The picture kept from before a daily-wake sleep or restart, until an image
+// is drawn: it gives way to the setup screen if the boot ends up unpaired.
+#if CONFIG_HOMEHUB_DAILY_WAKE
+static bool s_kept_panel;
+// What the last image refresh did, for led_status_take_shown(): 1 showed it,
+// -1 failed, 0 none since it last looked.
+static int s_shown_for_wake;
+// Whether the status screen interrupted the image under way (dw_draw_t).
+static dw_draw_t s_draw;
+#endif
 static bool s_image_dirty;
 static bool s_status_drawn;
+static bool s_refreshing;   // the status drawn is going to the panel now
 static const char *s_drawn_label;
 static char s_drawn_title[48];
 
 static SemaphoreHandle_t s_mutex;
 static led_state_t s_state = LED_STATE_BOOT;
+static bool s_bench;          // the bench switch on for the central: "Bench" before the status
+static bool s_drawn_bench;
 static char s_title[48];
 static TaskHandle_t s_task;
 
@@ -287,6 +348,12 @@ static const char *status_label(led_state_t state) {
         case LED_STATE_WS_DISCONNECTED:          return "Reconnecting";
         case LED_STATE_UNPAIRED:                 return "Not paired";
         case LED_STATE_ERROR:                    return "Error";
+        case LED_STATE_DEVICE_RELINK_NEEDED:     return "Pair again";
+        case LED_STATE_DEVICE_WAITING_UNLOCK:    return "Unlock your VM in the app";
+        case LED_STATE_DEVICE_REJECTED:          return "VM refused this device";
+        case LED_STATE_DEVICE_AUTH_UNAVAILABLE:  return "Reconnecting";
+        case LED_STATE_VM_PROOF_MISMATCH:
+        case LED_STATE_ATTESTATION_FAILED:       return "VM failed its security check";
     }
     return "";
 }
@@ -349,48 +416,103 @@ static void draw_character(void) {
     }
 }
 
+// The pairing prompt is on the panel: its words drawn and refreshed, an image only staged over them included (its
+// refresh hasn't started: image_over_prompt). *epoch: Link's hidings counted in the same step, under s_lock, which an
+// image takes to hide the prompt, so a report made after an image hid it is stale (link_pairing_prompt_presented_at).
+static bool prompt_on_show(uint32_t *epoch) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const char *confirm = status_label(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+    bool on = s_status_drawn && !s_refreshing && s_drawn_label == confirm;
+    *epoch = link_pairing_prompt_epoch();
+    xSemaphoreGive(s_lock);
+    return on;
+}
+
+// Link's setup prompt waits for its press: it has the panel, over an image or a status that came in meanwhile, so
+// it's never left waiting for words that aren't there.
+static bool prompt_waiting(led_state_t state) {
+    return state == LED_STATE_PAIRING_CONFIRM_REQUIRED || link_pairing_confirmation_armed();
+}
+
+// While the prompt waits but isn't on the panel (a refresh that failed, or one still to come): look again this
+// often, doubling to the most.
+#define PROMPT_RETRY_MS 1000
+#define PROMPT_RETRY_MAX_MS 8000
+
 static void epd_task(void *arg) {
     (void)arg;
     stack_monitor_t stack = STACK_MONITOR_INIT;
+    int retry_ms = 0;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!ulTaskNotifyTake(pdTRUE, retry_ms ? pdMS_TO_TICKS(retry_ms) : portMAX_DELAY)) {
+            retry_ms = retry_ms * 2 > PROMPT_RETRY_MAX_MS ? PROMPT_RETRY_MAX_MS : retry_ms * 2;
+        }
         while (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(STATUS_SETTLE_MS))) {
         }
-        char title[sizeof(s_title)];
-        xSemaphoreTake(s_mutex, portMAX_DELAY);
-        const char *label = status_label(s_state);
-        memcpy(title, s_title, sizeof(title));
-        xSemaphoreGive(s_mutex);
-
         xSemaphoreTake(s_panel_lock, portMAX_DELAY);
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        // The state is read in the same s_lock step that marks the refresh under way, so a prompt asked for after
+        // this read finds s_refreshing set and is never reported on show over the card this one replaces.
+        char title[sizeof(s_title)];
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        led_state_t state = s_state;
+        bool bench = s_bench;
+        memcpy(title, s_title, sizeof(title));
+        xSemaphoreGive(s_mutex);
+        // A slow panel shows a setup connection as it shows advertising: a refresh for it would still be running when
+        // the prompt came, and the prompt's own would have to wait for it.
+        if (s_panel->slow && state == LED_STATE_BLE_CONNECTED) state = LED_STATE_BLE_ADVERTISING;
+        bool prompt = prompt_waiting(state);
+        const char *confirm = status_label(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+        const char *label = prompt ? confirm : status_label(state);
+        if (prompt && s_image_mode) {
+            s_image_mode = false;   // the setup prompt takes the panel from the image (its card still there if the
+            s_image_dirty = false;  // image never refreshed: draw_done)
+        }
         bool redraw = !s_image_mode && (!s_status_drawn || label != s_drawn_label
-                                        || strcmp(title, s_drawn_title) != 0);
+                                        || bench != s_drawn_bench || strcmp(title, s_drawn_title) != 0);
         bool full = !s_status_drawn || s_fast_refreshes >= FULL_REFRESH_EVERY;
+        // Any refresh over the prompt's card takes it off the panel as it starts (below), the prompt's card redrawn
+        // with a new title or mark too: the prompt takes a press again only once a refresh of its card is done.
+        bool over_prompt = redraw && s_drawn_label == confirm;
         if (redraw) {
             memset(s_canvas, 255, s_canvas_bytes);
             // The title may sit in the character's blank top rows.
             draw_character();
             draw_text(title, s_panel->title_y, s_panel->title_max_scale);
-            draw_text(label, s_panel->status_y, s_panel->status_scale);
+            char line[64];
+            snprintf(line, sizeof(line), "%s%s", bench ? "Bench - " : "", label);   // the "Bench" mark
+            draw_text(line, s_panel->status_y, s_panel->status_scale);
             epd_dither();
             s_status_drawn = true;
             s_drawn_label = label;
+            s_drawn_bench = bench;
             memcpy(s_drawn_title, title, sizeof(s_drawn_title));
+            s_refreshing = true;
         }
         xSemaphoreGive(s_lock);
         if (redraw) {
+            if (over_prompt) link_pairing_prompt_hidden();   // the refresh starts: the card on the panel until now
             esp_err_t err = s_panel->update(s_frame, s_shown, full);
             if (err == ESP_OK) {
                 if (s_shown) memcpy(s_shown, s_frame, EPD_FRAME_BYTES);
                 s_fast_refreshes = full ? 0 : s_fast_refreshes + 1;
-            } else {
-                xSemaphoreTake(s_lock, portMAX_DELAY);
-                s_status_drawn = false;
-                xSemaphoreGive(s_lock);
             }
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (err != ESP_OK) s_status_drawn = false;
+            s_refreshing = false;
+            xSemaphoreGive(s_lock);
         }
         xSemaphoreGive(s_panel_lock);
+        uint32_t epoch;
+        if (!prompt) {
+            retry_ms = 0;
+        } else if (prompt_on_show(&epoch)) {
+            link_pairing_prompt_presented_at(epoch);   // its refresh is done: the prompt takes a press
+            retry_ms = state == LED_STATE_PAIRING_CONFIRM_REQUIRED ? 0 : PROMPT_RETRY_MAX_MS;   // held: till it ends
+        } else if (!retry_ms) {
+            retry_ms = PROMPT_RETRY_MS;   // not on the panel: drawn again until it is
+        }
         stack_monitor_poll(&stack);
     }
 }
@@ -398,6 +520,9 @@ static void epd_task(void *arg) {
 // ---- led_status.h -----------------------------------------------------------
 
 bool led_status_init(void) {
+    // A press counts once the prompt's refresh is done. Set first: a panel that fails to start never shows the
+    // prompt, so no press confirms.
+    link_pairing_set_late_prompt();
     s_panel = epd_panel_get();
     int pixel_bytes = EPD_COLOR ? 2 : 1;
     s_canvas_bytes = (size_t)EPD_W * EPD_H * pixel_bytes;
@@ -405,6 +530,9 @@ bool led_status_init(void) {
     s_frame = heap_caps_malloc(EPD_FRAME_BYTES, MALLOC_CAP_SPIRAM);
     if (s_panel->update_gray4) {
         s_gray4_frame = heap_caps_malloc((size_t)EPD_W * EPD_H / 4, MALLOC_CAP_SPIRAM);
+    }
+    if (s_panel->update_gray4_planes) {
+        s_gray4_old = heap_caps_malloc(EPD_FRAME_BYTES, MALLOC_CAP_SPIRAM);
     }
     size_t err_values;
     if (EPD_COLOR) {
@@ -421,6 +549,7 @@ bool led_status_init(void) {
     bool ok = s_canvas && s_frame && s_err && s_panel_lock && s_lock && s_mutex;
     if (!EPD_COLOR) ok = ok && s_shown;
     if (s_panel->update_gray4) ok = ok && s_gray4_frame;
+    if (s_panel->update_gray4_planes) ok = ok && s_gray4_old;
     if (!ok) {
         ESP_LOGE(TAG, "e-paper buffer alloc failed");
         return false;
@@ -435,7 +564,23 @@ bool led_status_init(void) {
         return false;
     }
     s_ready = true;
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    if (daily_wake_keep_panel()) {
+        // Back from the daily sleep: the panel still shows the last image (or
+        // status), and redrawing it would cost a 30 s refresh and the picture.
+        // A command's image or display.show_animation takes over as usual.
+        // The RAM canvas starts white, as a first image's would: a partial
+        // first draw leaves white around it, never uninitialized memory.
+        s_image_mode = true;
+        s_kept_panel = true;
+        memset(s_canvas, 255, s_canvas_bytes);
+        ESP_LOGI(TAG, "keeping the panel's picture from before the sleep");
+    } else {
+        xTaskNotifyGive(s_task);
+    }
+#else
     xTaskNotifyGive(s_task);
+#endif
     ESP_LOGI(TAG, "LED status ready: %s %dx%d e-paper, %s",
              s_panel->name, EPD_W, EPD_H, s_panel->depth);
     return true;
@@ -443,9 +588,46 @@ bool led_status_init(void) {
 
 void led_status_set_state(led_state_t state) {
     if (!s_ready) return;
+#if CONFIG_MUSE_BOOTGUARD_SAFE_LINK_QUIET
+    if (muse_bootguard_mode() == MUSE_BOOT_SAFE) state = LED_STATE_ERROR;   // SAFE shows the error state throughout
+#endif
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool changed = s_state != state;
     s_state = state;
+    xSemaphoreGive(s_mutex);
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    // The boot's checks cleared setup after the panel was kept (a revoked or
+    // unreadable pairing): the setup screen replaces the old picture.
+    // A companion's BLE connection to a board that is still set up isn't
+    // setup; a pairing confirmation always is (a re-setup asks it of a board
+    // still set up, and the prompt has to show).
+    bool setup = state == LED_STATE_SETUP_IDLE || state == LED_STATE_BLE_ADVERTISING
+                 || (state == LED_STATE_BLE_CONNECTED && !config_setup_complete())
+                 || state == LED_STATE_PAIRING_CONFIRM_REQUIRED || state == LED_STATE_UNPAIRED;
+    if (setup) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (s_kept_panel) {
+            s_kept_panel = false;
+            s_image_mode = false;
+            changed = true;
+        }
+        xSemaphoreGive(s_lock);
+    }
+#endif
+    uint32_t epoch;
+    if (state == LED_STATE_PAIRING_CONFIRM_REQUIRED && prompt_on_show(&epoch)) {
+        link_pairing_prompt_presented_at(epoch);   // a new prompt (a takeover) over the one already on the panel
+        xTaskNotifyGive(s_task);   // epd_task looks again, so the prompt's card stays while it waits
+    } else if (changed) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void led_status_set_bench(bool on) {
+    if (!s_ready) return;
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool changed = s_bench != on;
+    s_bench = on;
     xSemaphoreGive(s_mutex);
     if (changed) xTaskNotifyGive(s_task);
 }
@@ -470,6 +652,19 @@ int led_status_display_bits(void) {
     return s_panel->update_gray4 ? 2 : s_panel->bits_per_pixel;
 }
 
+bool led_status_display_round(void) {
+    return false;
+}
+
+// An image's refresh is starting (s_lock held, as it marks the status gone from the panel): a setup prompt waiting
+// there is covered (no press counts) until epd_task draws it back over the image once that refresh is done
+// (draw_done wakes it). Until then, while the image is only staged, its card is still on the panel and takes a
+// press. Hidden in the same step, so a report of the prompt on show checked before it is stale.
+static void image_over_prompt(void) {
+    s_status_drawn = false;
+    link_pairing_prompt_hidden();
+}
+
 bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     if (!s_ready || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > EPD_W || y + h > EPD_H) {
         return false;
@@ -478,10 +673,12 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     int pixel_bytes = EPD_COLOR ? 2 : 1;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (!s_image_mode) {
-        s_image_mode = true;
-        s_status_drawn = false;
+        s_image_mode = true;   // staged: the panel shows the status until the image's refresh (draw_done)
         memset(s_canvas, 255, s_canvas_bytes);
     }
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    dw_draw_rows(&s_draw);
+#endif
     for (int r = 0; r < h; r++) {
         uint8_t *line = s_canvas + ((size_t)(y + r) * EPD_W + x) * pixel_bytes;
         if (EPD_COLOR) {
@@ -498,29 +695,109 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     return true;
 }
 
-void led_status_draw_done(void) {
-    if (!s_ready) return;
+static bool draw_done(int gray_levels) {
+    if (!s_ready) return false;
+    if ((gray_levels == 4 && !s_panel->update_gray4_planes) ||
+        (gray_levels == 16 && !s_panel->update_gray16)) return false;
+    // Nothing staged (an empty image, or one a page's own refresh showed) is
+    // nothing that failed; a grayscale image always stages its frame.
+    esp_err_t err = gray_levels == 0 ? ESP_OK : ESP_ERR_INVALID_STATE;
     xSemaphoreTake(s_panel_lock, portMAX_DELAY);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     bool show = s_image_mode && s_image_dirty;
     if (show) {
         s_image_dirty = false;
-        if (s_panel->update_gray4) {
-            dither_gray4(s_canvas, s_gray4_frame, EPD_W, EPD_H, s_err);
-        } else {
-            epd_dither();
+        if (gray_levels == 4) {
+            dither_gray4_planes(s_canvas, s_gray4_old, s_frame, EPD_W, EPD_H, s_err);
+        } else if (gray_levels == 0) {
+            if (s_panel->update_gray4)
+                dither_gray4(s_canvas, s_gray4_frame, EPD_W, EPD_H, s_err);
+            else
+                epd_dither();
         }
+        image_over_prompt();   // its refresh starts now: the prompt's card, if it was there, goes
     }
     xSemaphoreGive(s_lock);
     if (show) {
-        esp_err_t err = s_panel->update_gray4 ? s_panel->update_gray4(s_gray4_frame)
-                                              : s_panel->update(s_frame, s_shown, true);
-        if (err == ESP_OK && s_shown && !s_panel->update_gray4) {
+        if (gray_levels == 4) {
+            err = s_panel->update_gray4_planes(s_gray4_old, s_frame);
+            // A grayscale image cannot supply the previous mono plane. The
+            // next status repaint takes the full waveform from a white base.
+            memset(s_shown, 255, EPD_FRAME_BYTES);
+            s_fast_refreshes = FULL_REFRESH_EVERY;
+        } else if (gray_levels == 16) {
+            err = s_panel->update_gray16(s_canvas);
+        } else {
+            err = s_panel->update_gray4 ? s_panel->update_gray4(s_gray4_frame)
+                                        : s_panel->update(s_frame, s_shown, true);
+        }
+        if (gray_levels == 0 && err == ESP_OK && s_shown && !s_panel->update_gray4) {
             memcpy(s_shown, s_frame, EPD_FRAME_BYTES);
         }
     }
     xSemaphoreGive(s_panel_lock);
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (show && err == ESP_OK) s_kept_panel = false;
+    // Not counted if the status screen took the panel during its rows or
+    // its refresh (it redraws over it once the panel's lock is free).
+    int shown = dw_draw_finish(&s_draw, show, err == ESP_OK);
+    if (show) s_shown_for_wake = shown;
+    xSemaphoreGive(s_lock);
+#endif
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    led_state_t state = s_state;
+    xSemaphoreGive(s_mutex);
+    if (show && prompt_waiting(state)) xTaskNotifyGive(s_task);   // the setup prompt back over the image
+    return err == ESP_OK;
 }
+
+bool led_status_draw_done(void) {
+    return draw_done(0);
+}
+
+#if CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179 || CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_IT8951
+void led_status_draw_gray_begin(void) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_image_mode = true;   // staged: the panel shows the status until the image's refresh (draw_done)
+    s_image_dirty = false;
+    memset(s_canvas, 255, s_canvas_bytes);
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    dw_draw_rows(&s_draw);
+#endif
+    xSemaphoreGive(s_lock);
+}
+
+bool led_status_draw_gray_done(int levels) {
+    return (levels == 4 || levels == 16) && draw_done(levels);
+}
+#endif
+
+#if CONFIG_HOMEHUB_DAILY_WAKE
+// daily_wake.h: what the last image refresh did since the last call.
+// image_fetch.c asks after each download.
+int led_status_take_shown(bool counts) {
+    if (!s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int shown = s_shown_for_wake;
+    s_shown_for_wake = 0;
+    // Marked under the panel's lock: a status screen over it comes before
+    // (clearing the result) or after (its image_gone undoes this), never
+    // between the take and the mark.
+    if (shown > 0 && counts) daily_wake_drawn();
+    xSemaphoreGive(s_lock);
+    return shown;
+}
+
+// daily_wake.h: the daily wake holds the panel's lock into its deep sleep.
+bool led_status_claim_panel(void) {
+    return !s_ready || xSemaphoreTake(s_panel_lock, 0) == pdTRUE;
+}
+
+void led_status_release_panel(void) {
+    if (s_ready) xSemaphoreGive(s_panel_lock);
+}
+#endif
 
 void led_status_show_animation(void) {
     if (!s_ready) return;
@@ -528,6 +805,13 @@ void led_status_show_animation(void) {
     bool was_image = s_image_mode;
     s_image_mode = false;
     s_image_dirty = false;
+#if CONFIG_HOMEHUB_DAILY_WAKE
+    dw_draw_replaced(&s_draw);
+    s_shown_for_wake = 0;   // a refresh already done, not yet taken, no longer shows either
+#endif
     xSemaphoreGive(s_lock);
-    if (was_image) xTaskNotifyGive(s_task);
+    if (was_image) {
+        daily_wake_image_gone();
+        xTaskNotifyGive(s_task);
+    }
 }

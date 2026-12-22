@@ -23,7 +23,7 @@ import subprocess
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from musegadget import config, network
+from musegadget import config, network, tls
 from musegadget.muse_api import API_BASE
 
 
@@ -52,11 +52,9 @@ def check_pairing(directory: Path) -> CheckResult:
         return {"name": "Pairing", "status": "FAIL",
                 "detail": f"Cannot read saved pairing (OS error {exc.errno}).",
                 "hint": f"Check the state directory: {directory}."}
-    if not isinstance(saved, dict) or not all(
-        isinstance(saved.get(key), str) and saved[key].strip()
-        for key in ("access_token", "refresh_token")
-    ):
-        return {"name": "Pairing", "status": "FAIL", "detail": "Saved pairing lacks device tokens.",
+    problem = config.pairing_problem(saved)
+    if problem is not None:
+        return {"name": "Pairing", "status": "FAIL", "detail": problem,
                 "hint": "Run sudo musegadget pair --force to pair again."}
     return {"name": "Pairing", "status": "OK", "detail": "Device tokens are saved.",
             "hint": "This checks local structure, not whether Muse accepts the tokens."}
@@ -89,8 +87,20 @@ def check_sdk_token(directory: Path) -> CheckResult:
             "hint": "This does not check expiry or revocation online."}
 
 
+# OpenRC keeps this file while it runs the system; the installer checks it too.
+OPENRC_SOFTLEVEL = Path("/run/openrc/softlevel")
+
+# dinit's control socket, present while the system instance runs; the
+# installer checks for it too.
+DINIT_SOCKET = Path("/run/dinitctl")
+
+
 def check_service() -> CheckResult:
-    """Inspect the installed systemd unit without starting or restarting it."""
+    """Inspect the installed service without starting or restarting it."""
+    if OPENRC_SOFTLEVEL.exists():
+        return check_openrc_service()
+    if DINIT_SOCKET.exists():
+        return check_dinit_service()
     executable: str | None = shutil.which("systemctl")
     if executable is None:
         return {"name": "Service", "status": "FAIL", "detail": "systemctl is unavailable.",
@@ -98,7 +108,7 @@ def check_service() -> CheckResult:
     try:
         result: subprocess.CompletedProcess[str] = subprocess.run(
             [executable, "--no-pager", "is-active", "musegadget.service"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True, text=True, errors="replace", timeout=5, check=False,
         )
     except subprocess.TimeoutExpired:
         return {"name": "Service", "status": "FAIL", "detail": "systemctl timed out after 5 seconds.",
@@ -115,6 +125,66 @@ def check_service() -> CheckResult:
             "hint": "Inspect sudo systemctl status musegadget and sudo journalctl -u musegadget -n 50."}
 
 
+def check_openrc_service() -> CheckResult:
+    """Inspect the installed OpenRC service without starting or restarting it."""
+    executable: str | None = shutil.which("rc-service")
+    if executable is None:
+        return {"name": "Service", "status": "FAIL", "detail": "rc-service is unavailable.",
+                "hint": "Check the OpenRC installation."}
+    try:
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            [executable, "musegadget", "status"],
+            capture_output=True, text=True, errors="replace", timeout=5, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"name": "Service", "status": "FAIL", "detail": "rc-service timed out after 5 seconds.",
+                "hint": "Inspect sudo rc-service musegadget status."}
+    except OSError as exc:
+        return {"name": "Service", "status": "FAIL",
+                "detail": f"Could not run rc-service (OS error {exc.errno}).",
+                "hint": "Inspect sudo rc-service musegadget status."}
+    if result.returncode == 0:
+        return {"name": "Service", "status": "OK", "detail": "The musegadget service is started.",
+                "hint": "An active process does not confirm a connected Muse session."}
+    return {"name": "Service", "status": "FAIL",
+            "detail": f"The musegadget service is not started (rc-service exit {result.returncode}).",
+            "hint": "Inspect sudo rc-service musegadget status and sudo tail -n 50 /var/log/musegadget.log."}
+
+
+def check_dinit_service() -> CheckResult:
+    """Inspect the installed dinit service without starting or restarting it."""
+    executable: str | None = shutil.which("dinitctl")
+    if executable is None:
+        return {"name": "Service", "status": "FAIL", "detail": "dinitctl is unavailable.",
+                "hint": "Check the dinit installation."}
+    if not os.access(DINIT_SOCKET, os.W_OK):
+        # The system instance's socket is root's; an unprivileged doctor
+        # cannot ask it anything, which says nothing about the service.
+        return {"name": "Service", "status": "WARN",
+                "detail": "Cannot query the system dinit as this account.",
+                "hint": "Run musegadget doctor as root to check the service."}
+    # dinitctl status exits 0 for any loaded service, stopped or failed
+    # included; is-started exits 0 only while it is started.
+    try:
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            [executable, "is-started", "musegadget"],
+            capture_output=True, text=True, errors="replace", timeout=5, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"name": "Service", "status": "FAIL", "detail": "dinitctl timed out after 5 seconds.",
+                "hint": "Inspect doas dinitctl status musegadget."}
+    except OSError as exc:
+        return {"name": "Service", "status": "FAIL",
+                "detail": f"Could not run dinitctl (OS error {exc.errno}).",
+                "hint": "Inspect doas dinitctl status musegadget."}
+    if result.returncode == 0:
+        return {"name": "Service", "status": "OK", "detail": "The musegadget service is started.",
+                "hint": "An active process does not confirm a connected Muse session."}
+    return {"name": "Service", "status": "FAIL",
+            "detail": f"The musegadget service is not started (dinitctl exit {result.returncode}).",
+            "hint": "Inspect doas dinitctl status musegadget and doas tail -n 50 /var/log/musegadget.log."}
+
+
 def check_bluetooth() -> CheckResult:
     """Check BlueZ's default controller; Bluetooth is needed for pairing, not normal operation."""
     executable: str | None = shutil.which("bluetoothctl")
@@ -123,7 +193,7 @@ def check_bluetooth() -> CheckResult:
                 "hint": "Install BlueZ before pairing. An already-paired gadget can still connect."}
     try:
         result: subprocess.CompletedProcess[str] = subprocess.run(
-            [executable, "show"], capture_output=True, text=True, timeout=5, check=False,
+            [executable, "show"], capture_output=True, text=True, errors="replace", timeout=5, check=False,
         )
     except subprocess.TimeoutExpired:
         return {"name": "Bluetooth", "status": "WARN",
@@ -145,6 +215,9 @@ def check_bluetooth() -> CheckResult:
 
 def check_network() -> CheckResult:
     """Use the setup TCP probe; this does not test TLS, credentials, or a VM session."""
+    proxy: str | None = network.api_proxy()
+    if proxy is not None:
+        return _check_network_through(proxy)
     if network.is_online(timeout=5.0):
         return {"name": "Muse API TCP", "status": "OK",
                 "detail": f"{API_BASE} accepts a TCP connection on port 443.",
@@ -154,6 +227,43 @@ def check_network() -> CheckResult:
             "hint": "Check DNS, internet access, and outbound HTTPS firewall rules."}
 
 
+def _check_network_through(proxy: str) -> CheckResult:
+    """The setup probe through the configured proxy, which is shown without credentials."""
+    shown: str = network.proxy_display(proxy)
+    if not network.proxy_supported(proxy):
+        return {"name": "Muse API TCP", "status": "FAIL",
+                "detail": f"The proxy {shown} is not an http:// proxy.",
+                "hint": "musegadget supports HTTP CONNECT proxies only; set https_proxy to an http:// URL."}
+    if network.is_online(timeout=5.0):
+        return {"name": "Muse API TCP", "status": "OK",
+                "detail": f"{API_BASE} is reachable on port 443 through the proxy {shown}.",
+                "hint": "TLS, token validity, and the Muse VM connection are not tested."}
+    return {"name": "Muse API TCP", "status": "FAIL",
+            "detail": f"Could not reach {API_BASE} on port 443 through the proxy {shown}.",
+            "hint": "Check the proxy address, its port and credentials, and that it allows CONNECT to port 443."}
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def check_trust_store() -> CheckResult:
+    """Check the system trust store, which musegadget won't use while it holds a compromised root."""
+    problem: str | None = tls.trust_store_problem()
+    if problem is not None:
+        return {"name": "Root CAs", "status": "FAIL",
+                "detail": f"{_sentence(problem)}, so musegadget won't connect.",
+                "hint": f"{_sentence(tls.FIX)}."}
+    warning: str | None = tls.trust_store_warning()
+    if warning is not None:
+        return {"name": "Root CAs", "status": "WARN",
+                "detail": f"{_sentence(warning)}. musegadget still connects.",
+                "hint": f"{_sentence(tls.RETIRED_FIX)}."}
+    return {"name": "Root CAs", "status": "OK",
+            "detail": "The system trust store has none of the distrusted root CAs.",
+            "hint": "Keep the ca-certificates package up to date."}
+
+
 def run_checks() -> tuple[CheckResult, ...]:
     """Collect independent checks, leaving device files and services unchanged."""
     if platform.system() != "Linux":
@@ -161,7 +271,7 @@ def run_checks() -> tuple[CheckResult, ...]:
                  "hint": "Run sudo musegadget doctor on the Linux gadget itself."},)
     directory: Path = config.state_dir()
     return (check_pairing(directory), check_sdk_token(directory), check_service(),
-            check_bluetooth(), check_network())
+            check_bluetooth(), check_network(), check_trust_store())
 
 
 def format_check(result: CheckResult) -> str:

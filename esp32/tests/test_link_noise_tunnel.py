@@ -18,8 +18,11 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # its helpers, also when run from esp32/ as tests.<module>
+from host_sanitizers import sanitizer_flags  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,7 +44,7 @@ class LinkNoiseTunnelTest(unittest.TestCase):
             start = control.index("static char s_register_req_id[")
             end = control.index("static TaskHandle_t", start)
             registration_state = control[start:end]
-            start = control.index("static void process_inbound_body_chunk(")
+            start = control.index("// A control-stream message cut across BodyChunks")
             end = control.index("// The session loop's pause", start)
             (out / "control_inbound.inc").write_text(
                 registration_state + control[start:end])
@@ -67,6 +70,7 @@ class LinkNoiseTunnelTest(unittest.TestCase):
             constants = "#define SMALL_CONTROL_SESSION 0\n#define CARDPUTER_CONTROL_SESSION 0\n" + "\n".join(line for line in control.splitlines()
                                   if line.startswith(("#define CTRL_STREAM_ID",
                                                       "#define CTRL_BODY_CHUNK_MAX",
+                                                      "#define RX_IDLE_TIMEOUT_MS",
                                                       "#define OUT_SVC_SCRATCH",
                                                       "#define OUT_ENV_SCRATCH",
                                                       "#define WS_HEADROOM")))
@@ -74,8 +78,10 @@ class LinkNoiseTunnelTest(unittest.TestCase):
             ws_end = control.index("#endif", ws_start) + len("#endif")
             constants += "\n" + control[ws_start:ws_end]
             (out / "control_sender.inc").write_text(constants + "\n" + control[start:end])
+            # The control-state cleanup at the top of the label, up to where
+            # the session's buffers are released (a free, or a board's #if).
             start = control.index("cleanup:\n") + len("cleanup:\n")
-            end = control.index("    free(ws_buf);", start)
+            end = re.compile(r"^(?:#|    free\()", re.M).search(control, start).start()
             (out / "control_cleanup.inc").write_text(control[start:end])
             start = control.index("    // Drain any stale results from previous sessions")
             end = control.index("    // 5. Queue link.register", start)
@@ -88,7 +94,7 @@ class LinkNoiseTunnelTest(unittest.TestCase):
             compiled_json = subprocess.run(
                 [*shlex.split(os.environ.get("CC", "cc")), "-std=c11",
                  "-Wall", "-Wextra", "-Werror", "-g",
-                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                 *sanitizer_flags(),
                  "-c", str(ROOT / "tests/link_fakes/cJSON.c"),
                  "-o", str(json_object)],
                 capture_output=True, text=True, env=env,
@@ -102,7 +108,7 @@ class LinkNoiseTunnelTest(unittest.TestCase):
             compiled = subprocess.run(
                 [*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17",
                  "-Wall", "-Wextra", "-Werror", "-g",
-                 "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                 *sanitizer_flags(),
                  "-DCONFIG_SPIRAM=1", "-DCONFIG_HOMEHUB_TUNNEL=1",
                  "-I", str(ROOT / "main"), "-I", tmpdir,
                  "-I", str(core / "include"),
@@ -145,6 +151,12 @@ class LinkNoiseTunnelTest(unittest.TestCase):
     def test_control_attempted_send_failure_is_fatal(self):
         self.run_harness("failures")
 
+    def test_silent_session_pings_then_reconnects(self):
+        self.run_harness("rx_idle")
+
+    def test_dead_connection_reconnects_at_tunnel_timeout(self):
+        self.run_harness("dead_connection")
+
     def test_config_guard_rejects_either_stale_tcp_limit(self):
         source = (ROOT / "cmake" / "validate_config.cmake").read_text()
         start = source.index("# TCP limits:")
@@ -154,19 +166,25 @@ class LinkNoiseTunnelTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=cache) as tmpdir:
             script = Path(tmpdir) / "guard.cmake"
             base = dict(snd=16384, wnd=16384, cardputer=False, tunnel=True, psram=True,
-                        c5=False, lwip_psram=False, dyn_rx=32, ooseq=4)
+                        c5=False, lwip_psram=False, dyn_rx=32, ooseq=4, mbox=64,
+                        scale=False, ignore_notfound=True)
             c5 = dict(base, snd=65535, wnd=65535, c5=True, lwip_psram=True, dyn_rx=64, ooseq=12)
+            c5_scaled = dict(c5, snd=98304, wnd=98304, scale=True, ignore_notfound=False,
+                             dyn_rx=96, mbox=96)
             cases = [
                 (base, True),
                 (dict(base, snd=65535), False),
                 (dict(base, wnd=65535), False),
                 (dict(base, snd=5760, wnd=5760, cardputer=True, tunnel=False, psram=False), True),
+                (dict(base, snd=5760, wnd=5760, cardputer_v11=True, tunnel=False, psram=False), True),
+                (dict(base, snd=5760, wnd=5760, cardputer_v11=True, psram=False), False),
                 (dict(base, snd=5760, wnd=5760, cardputer=True, psram=False), False),
                 (dict(base, snd=5760, wnd=5760, cardputer=True, tunnel=False), False),
                 (dict(base, snd=5760, wnd=5760, tunnel=False, psram=False), False),
                 # Other boards get no larger windows, PSRAM or not.
                 (dict(base, snd=32768, wnd=32768, lwip_psram=True), False),
                 (dict(base, snd=65535, wnd=65535, lwip_psram=True, dyn_rx=64, ooseq=12), False),
+                (dict(c5_scaled, c5=False), False),
                 # The C5 with the measured setup, and with each part missing.
                 (c5, True),
                 (dict(c5, snd=32768, wnd=32768), True),
@@ -176,6 +194,17 @@ class LinkNoiseTunnelTest(unittest.TestCase):
                 (dict(c5, lwip_psram=False), False),
                 (dict(c5, psram=False), False),
                 (dict(c5, snd=131072), False),
+                # ESP-IDF drops a mailbox over 64 back to 6 without window scaling.
+                (dict(c5, mbox=6), False),
+                # Over 64 KiB: window scaling, PSRAM required at boot and a
+                # receive path for 96 KiB, each one needed.
+                (c5_scaled, True),
+                (dict(c5_scaled, scale=False), False),
+                (dict(c5_scaled, ignore_notfound=True), False),
+                (dict(c5_scaled, dyn_rx=64), False),
+                (dict(c5_scaled, mbox=64), False),
+                (dict(c5_scaled, wnd=98305), False),
+                (dict(c5_scaled, snd=98305), False),
                 # The data-path bench (never shipped) may try anything.
                 (dict(base, snd=131072, wnd=131072, bench=True), True),
             ]
@@ -186,12 +215,16 @@ class LinkNoiseTunnelTest(unittest.TestCase):
                         f"set(CONFIG_LWIP_TCP_SND_BUF_DEFAULT {cfg['snd']})\n"
                         f"set(CONFIG_LWIP_TCP_WND_DEFAULT {cfg['wnd']})\n"
                         f"set(CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_ADV {on(cfg['cardputer'])})\n"
+                        f"set(CONFIG_MUSE_BOARD_M5STACK_CARDPUTER_V11 {on(cfg.get('cardputer_v11'))})\n"
                         f"set(CONFIG_HOMEHUB_TUNNEL {on(cfg['tunnel'])})\n"
                         f"set(CONFIG_SPIRAM {on(cfg['psram'])})\n"
                         f"set(CONFIG_IDF_TARGET_ESP32C5 {on(cfg['c5'])})\n"
                         f"set(CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP {on(cfg['lwip_psram'])})\n"
                         f"set(CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM {cfg['dyn_rx']})\n"
                         f"set(CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS {cfg['ooseq']})\n"
+                        f"set(CONFIG_LWIP_TCP_RECVMBOX_SIZE {cfg['mbox']})\n"
+                        f"set(CONFIG_LWIP_WND_SCALE {on(cfg['scale'])})\n"
+                        f"set(CONFIG_SPIRAM_IGNORE_NOTFOUND {on(cfg['ignore_notfound'])})\n"
                         f"set(CONFIG_HOMEHUB_PIPELINE_BENCH {on(cfg.get('bench'))})\n" + guard
                     )
                     ran = subprocess.run(
@@ -215,7 +248,9 @@ class LinkNoiseTunnelTest(unittest.TestCase):
         cfg = values(ROOT / "sdkconfig.defaults")
         cfg.update(values(ROOT / "sdkconfig.defaults.esp32c5"))
         cfg["CONFIG_IDF_TARGET_ESP32C5"] = "y"
-        self.assertEqual(cfg["CONFIG_LWIP_TCP_WND_DEFAULT"], "65535")
+        # The scaled window field (16 bits) has to reach the whole window.
+        self.assertLessEqual(int(cfg["CONFIG_LWIP_TCP_WND_DEFAULT"]),
+                             0xFFFF << int(cfg["CONFIG_LWIP_TCP_RCV_SCALE"]))
         self.assertIn(int(cfg["CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS"]), range(1, 13))
         # The block-ack window may be at most twice the static RX buffers.
         self.assertLessEqual(int(cfg["CONFIG_ESP_WIFI_RX_BA_WIN"]),
@@ -238,6 +273,23 @@ class LinkNoiseTunnelTest(unittest.TestCase):
             ran = subprocess.run(["cmake", "-P", str(script)], capture_output=True, text=True,
                                  env={**os.environ, "TMPDIR": tmpdir})
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+
+    def test_internal_ram_bench_baseline_keeps_the_shared_receive_path(self):
+        # tools/coexist/sdkconfig.net-internal16 turns lwIP's PSRAM off, which
+        # also turns window scaling off; ESP-IDF then caps the TCP receive
+        # mailbox at 64 and would drop the C5's 96 back to its default of 6.
+        def values(path):
+            return dict(line.split("=", 1) for line in path.read_text().splitlines()
+                        if line.startswith("CONFIG_") and "=" in line)
+        shared = values(ROOT / "sdkconfig.defaults")
+        cfg = dict(shared)
+        cfg.update(values(ROOT / "sdkconfig.defaults.esp32c5"))
+        cfg.update(values(ROOT / "tools" / "coexist" / "sdkconfig.net-internal16"))
+        self.assertEqual(cfg["CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP"], "n")
+        self.assertEqual(cfg["CONFIG_LWIP_TCP_WND_DEFAULT"], "16384")
+        for key in ("CONFIG_LWIP_TCP_RECVMBOX_SIZE", "CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM"):
+            self.assertEqual(cfg[key], shared[key], key)
+        self.assertLessEqual(int(cfg["CONFIG_LWIP_TCP_RECVMBOX_SIZE"]), 64)
 
 
 if __name__ == "__main__":

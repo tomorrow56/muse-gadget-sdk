@@ -23,8 +23,13 @@
 #include "freertos/task.h"
 #include "muse_audio.h"
 #include "muse_board.h"
-#include "muse_link.h"
+#include "muse_lcd_touch_report.h"
+#include "muse_press_order.h"   /* muse_input_press_seen_for() */
 #include "eink/muse_eink.h"
+#if CONFIG_MUSE_POWER_TEST
+#include <stdio.h>
+#include "muse_power_test_board.h"
+#endif
 #if CONFIG_MUSE_STICKY_SD
 #include "driver/spi_master.h"
 #include "driver/sdspi_host.h"
@@ -44,7 +49,7 @@ static i2s_chan_handle_t s_mic;
 static sdmmc_card_t *s_card;
 static SemaphoreHandle_t s_sd_lock;
 #endif
-static bool s_was_pressed, s_mic_on;
+static bool s_mic_on;
 static int64_t s_gauge_log_us;
 
 static esp_err_t gauge_connect(void)
@@ -77,6 +82,7 @@ static esp_err_t sd_bus_init(void)
 }
 
 static void sd_task(void *arg);
+void sticky_eink_probe_controller(void);   /* board_reterminal_sticky_eink.cpp */
 #endif
 
 static esp_err_t init(void)
@@ -126,6 +132,7 @@ static esp_err_t init(void)
     if (gauge_connect() != ESP_OK) ESP_LOGW(TAG, "BQ27220 not responding; retrying later");
     if (touch_start() != ESP_OK) ESP_LOGW(TAG, "GT911 unavailable; buttons remain active");
 #if CONFIG_MUSE_STICKY_SD
+    sticky_eink_probe_controller();   /* before the bus: the probe takes its pins */
     ESP_RETURN_ON_ERROR(sd_bus_init(), TAG, "shared SD/panel SPI bus");
     s_sd_lock = xSemaphoreCreateMutex();
     if (!s_sd_lock || xTaskCreate(sd_task, "sticky_sd", 4096, NULL, 2, NULL) != pdPASS) {
@@ -182,20 +189,40 @@ static uint16_t sticky_touch_y(uint16_t raw)
     return raw < SCREEN_H ? SCREEN_H - 1 - raw : 0;
 }
 
-static bool touch_read(int16_t *x, int16_t *y)
+/* A read with no new report (the GT911's buffer not ready) gives the last report again; a corrupt frame (an impossible
+ * point count) is no reading (muse_lcd_touch_fetch). After a read that failed, which may have taken the report that
+ * came since (the GT911 driver's last step, the write that clears its buffer, can fail after the controller took
+ * it), a read with no new report is no reading either, until a new report: a finger that went down meanwhile was
+ * never seen up after a prompt that shows now, and a held press whose lift went with it ends as lost (no tap, its
+ * talk turn over) after the e-paper UI's TOUCH_LOST_READS reads in a row with no reading. */
+static int touch_read(int16_t *x, int16_t *y)
 {
-    esp_lcd_touch_point_data_t point;
+    static int last;   /* the last report: 1 a finger at last_x, last_y */
+    static int16_t last_x, last_y;
+    static bool unsure;   /* a read failed since the last report */
+    esp_lcd_touch_point_data_t point = { 0 };
     uint8_t count = 0;
-    if (!s_touch || esp_lcd_touch_read_data(s_touch) != ESP_OK ||
-        esp_lcd_touch_get_data(s_touch, &point, &count, 1) != ESP_OK || !count) {
-        s_was_pressed = false;
-        return false;
+    muse_lcd_report_t report = s_touch ? muse_lcd_touch_fetch(s_touch, &point, &count, 1) : MUSE_LCD_REPORT_FAILED;
+    if (report == MUSE_LCD_REPORT_FAILED) {
+        unsure = true;
     }
-    *x = point.x < SCREEN_W ? point.x : SCREEN_W - 1;
-    *y = sticky_touch_y(point.y);
-    if (!s_was_pressed && muse_link_state() == MUSE_LINK_CONFIRM) muse_link_talk_press();
-    s_was_pressed = true;
-    return true;
+    if (report == MUSE_LCD_REPORT_FAILED || (report == MUSE_LCD_REPORT_SAME && unsure)) {
+        return -1;   /* no reading: neither a lift nor a touch */
+    }
+    if (report == MUSE_LCD_REPORT_NEW) {
+        unsure = false;
+        last = count != 0;
+        /* The pairing prompt's tap is the e-paper UI's (its whole screen is Confirm): no press from here. */
+        if (last) {
+            last_x = point.x < SCREEN_W ? point.x : SCREEN_W - 1;
+            last_y = sticky_touch_y(point.y);
+        }
+    }
+    if (last) {
+        *x = last_x;
+        *y = last_y;
+    }
+    return last;
 }
 
 #if CONFIG_MUSE_STICKY_SD
@@ -279,9 +306,11 @@ static esp_err_t mic_read(int16_t *mono, size_t frames)
 
 static unsigned poll_buttons(void)
 {
-    return muse_gpio_button_poll(&s_ai) |
-           (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS ? MUSE_BTN_UP : 0) |
-           (muse_gpio_button_poll(&s_down) & MUSE_BTN_TALK_PRESS ? MUSE_BTN_DOWN : 0);
+    /* Each key's press counts from its own key's evidence. */
+    unsigned ai = muse_input_press_seen_for(muse_gpio_button_poll(&s_ai));
+    unsigned up = muse_input_press_seen_for(muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS ? MUSE_BTN_UP : 0);
+    unsigned down = muse_input_press_seen_for(muse_gpio_button_poll(&s_down) & MUSE_BTN_TALK_PRESS ? MUSE_BTN_DOWN : 0);
+    return ai | up | down;
 }
 
 static void wait_buttons(int timeout_ms)
@@ -325,6 +354,17 @@ static esp_err_t read_power(muse_power_t *out)
     out->battery_mv = mv;
     out->battery_pct = soc;
     out->charging = out->usb && (int16_t)current > 0;
+    /* The gauge's FC (BatteryStatus bit 9), set when it sees the
+     * charger terminate (taper current), never its SOC. */
+    uint16_t status;
+    out->charge_done = out->usb && gauge_read(0x0a, &status) == ESP_OK && (status & (1u << 9));
+#if CONFIG_MUSE_POWER_TEST
+    /* The diagnostic suppresses ESP_LOG; keep gauge evidence outside its JSON. */
+    char line[96];
+    int n = snprintf(line, sizeof(line), "STICKY_GAUGE soc_pct=%u voltage_mv=%u current_ma=%d\n",
+                     (unsigned)soc, (unsigned)mv, (int)(int16_t)current);
+    if (n > 0 && n < (int)sizeof(line)) { muse_ptest_board_console_write(line, (size_t)n); }
+#endif
     return ESP_OK;
 }
 
@@ -352,6 +392,12 @@ static esp_err_t power_off(void)
     return ESP_FAIL;
 }
 
+/* The SAFE key (muse_board_t.safe_key: the way into and out of SAFE): the AI button (GPIO4), read raw. */
+static bool safe_key(void)
+{
+    return muse_gpio_safe_key(GPIO_NUM_4, true);
+}
+
 static const muse_board_t s_board = {
     .name = "Seeed reTerminal Sticky",
     .width = SCREEN_W,
@@ -361,7 +407,7 @@ static const muse_board_t s_board = {
     .touch_talk = true,
     .diagonal_in = 3.97f,
     .talk_button = "AI button",
-    .frame_ms = 700,    /* about the fastest a fast refresh (610 ms) keeps up with */
+    .frame_ms = 250,    /* tuned short waveform; presentation still waits for BUSY */
     .init = init,
     .display_pause = muse_eink_display_pause,
     .touch_read = touch_read,
@@ -371,7 +417,9 @@ static const muse_board_t s_board = {
     .poll_buttons = poll_buttons,
     .wait_buttons = wait_buttons,
     .read_power = read_power,
+    .charged = MUSE_CHARGED_DONE,   /* the BQ27220's FC bit; MUSE_CHARGED_PERCENT for the % fallback */
     .power_off = power_off,
+    .safe_key = safe_key,
 };
 
 const muse_board_t *muse_board_get(void)
