@@ -16,6 +16,8 @@ limitations under the License.
 
 # Muse Gadgets
 
+English · [日本語](README.ja.md) · [Open Web Serial UI](https://tomorrow56.github.io/muse-gadget-sdk/)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/images/muse-gadgets-dark.png">
@@ -48,6 +50,13 @@ token to pair.
 To install supported prebuilt ESP32 firmware without setting up ESP-IDF, use
 the [Muse Gadget Web Flasher](https://meta.github.io/muse-gadget-sdk/)
 in Chrome or Edge on a desktop computer.
+
+To check status or change settings on a compatible ESP32 gadget, connect it
+with a USB data cable and open this fork’s [Web Serial UI](https://tomorrow56.github.io/muse-gadget-sdk/)
+in desktop Chrome or Edge. Select **Connect via USB** and choose the device’s
+serial port. With this fork’s SpotPear firmware, you can also select a WaveNet
+voice and switch between the main chat and a side chat. Save your changes and
+restart the gadget to switch chats. See the [USB setup guide in Japanese](esp32/tools/muse/SERIAL_SETUP.md).
 
 ESP32, Beken and Linux gadgets pair with the Muse app on iOS and Android, via
 Settings > Devices. Turn on **Allow community devices** there first (under
