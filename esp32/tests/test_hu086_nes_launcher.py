@@ -135,6 +135,51 @@ class Hu086NesLauncher(unittest.TestCase):
         self.assertEqual(canary.read_bytes(), b'keep this save')
         self.assertIn('COMPILE_DEFINITIONS "fopen=hu086_nes_fopen"', (MAIN / 'CMakeLists.txt').read_text())
 
+    def test_spi_completion_requests_isr_switch_even_when_driver_discards_return(self):
+        main = (MAIN / 'main.c').read_text()
+        callback = 'static bool transferred(' + main.split('static bool transferred(', 1)[1].split('\nstatic void draw_band(', 1)[0]
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef int BaseType_t;
+typedef void *esp_lcd_panel_io_handle_t;
+typedef struct { int unused; } esp_lcd_panel_io_event_data_t;
+#define pdFALSE 0
+#define pdTRUE 1
+static void *dma_done = (void *)0x42;
+static BaseType_t requested_wake;
+static unsigned signals, switches;
+static void xSemaphoreGiveFromISR(void *semaphore, BaseType_t *wake) {
+    assert(semaphore == dma_done && *wake == pdFALSE);
+    signals++;
+    *wake = requested_wake;
+}
+void request_switch(void) { assert(signals > switches && requested_wake == pdTRUE); switches++; }
+#define portYIELD_FROM_ISR() request_switch()
+''' + callback + r'''
+static void sdk_spi_post_callback(void) { transferred(NULL, NULL, NULL); }
+int main(void) {
+    requested_wake = pdFALSE;
+    assert(!transferred(NULL, NULL, NULL));
+    assert(signals == 1 && switches == 0);
+    requested_wake = pdTRUE;
+    sdk_spi_post_callback();
+    assert(signals == 2 && switches == 1);
+    assert(transferred(NULL, NULL, NULL));
+    assert(signals == 3 && switches == 2);
+    requested_wake = pdFALSE;
+    sdk_spi_post_callback();
+    assert(signals == 4 && switches == 2);
+    return 0;
+}
+'''
+        executable = self.root / 'spi_completion'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(executable)],
+                       input=harness, text=True, check=True, capture_output=True)
+        result = subprocess.run([str(executable)], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_emulation_preempts_idle_and_transfers_complete_frames_in_fifteen_bands(self):
         port = (MAIN / 'osd_port.c').read_text()
         run = 'void hu086_nes_run(' + port.split('void hu086_nes_run(', 1)[1]

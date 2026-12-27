@@ -43,6 +43,7 @@ static bool transferred(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_dat
 {
     BaseType_t wake = pdFALSE;
     xSemaphoreGiveFromISR(dma_done, &wake);
+    if (wake == pdTRUE) portYIELD_FROM_ISR();
     return wake == pdTRUE;
 }
 
@@ -134,24 +135,31 @@ void hu086_text_screen(const char *title, const char *const *rows, size_t count,
 void hu086_nes_frame(const uint8_t *const *lines, const uint16_t *palette)
 {
     static unsigned frames;
-    static int64_t since, draw_us;
+    static int64_t since, draw_us, rgb_us, lcd_us;
     int64_t started = esp_timer_get_time();
     if (!since) since = started;
     for (int y = 0; y < 240; y += LCD_BAND_ROWS) {
+        int64_t band_started = esp_timer_get_time();
         for (int dy = 0; dy < LCD_BAND_ROWS; dy++) {
             for (int x = 0; x < 256; x++) band[dy * 256 + x] = palette[lines[y + dy][x]];
         }
+        int64_t converted = esp_timer_get_time();
         draw_band(32, y, 256, LCD_BAND_ROWS);
+        rgb_us += converted - band_started;
+        lcd_us += esp_timer_get_time() - converted;
     }
     int64_t now = esp_timer_get_time();
     draw_us += now - started;
     frames++;
     if (now - since >= 2000000) {
-        ESP_LOGI("hu086.nes", "NES video: %u frames in %u ms, draw avg=%u us", frames,
-                 (unsigned)((now - since) / 1000), (unsigned)(draw_us / frames));
+        ESP_LOGI("hu086.nes", "NES video: %u frames in %u ms, draw avg=%u us, rgb avg=%u us, lcd avg=%u us", frames,
+                 (unsigned)((now - since) / 1000), (unsigned)(draw_us / frames),
+                 (unsigned)(rgb_us / frames), (unsigned)(lcd_us / frames));
         since = now;
         frames = 0;
         draw_us = 0;
+        rgb_us = 0;
+        lcd_us = 0;
     }
 }
 
