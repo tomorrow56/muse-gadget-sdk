@@ -74,8 +74,17 @@ void osd_getsoundinfo(sndinfo_t *info)
     info->bps = 16;
 }
 
-static int video_init(int width, int height) { return width == 256 && height == 240 ? 0 : -1; }
-static void video_shutdown(void) {}
+static bitmap_t *video_surface;
+static int video_init(int width, int height)
+{
+    if (width != 256 || height != 240) return -1;
+    if (!video_surface) video_surface = bmp_create(width, height, 0);
+    return video_surface ? 0 : -1;
+}
+static void video_shutdown(void)
+{
+    if (video_surface) bmp_destroy(&video_surface);
+}
 static int video_mode(int width, int height) { return video_init(width, height); }
 static void video_palette(rgb_t *colors)
 {
@@ -86,10 +95,9 @@ static void video_palette(rgb_t *colors)
 }
 static void video_clear(uint8 color)
 {
-    bitmap_t *bitmap = vid_getbuffer();
-    if (bitmap) bmp_clear(bitmap, color);
+    if (video_surface) bmp_clear(video_surface, color);
 }
-static bitmap_t *video_lock(void) { return vid_getbuffer(); }
+static bitmap_t *video_lock(void) { return video_surface; }
 static void video_unlock(int count, rect_t *rectangles) {}
 static void video_blit(bitmap_t *bitmap, int count, rect_t *rectangles)
 {

@@ -133,6 +133,109 @@ class Hu086NesLauncher(unittest.TestCase):
         self.assertEqual(canary.read_bytes(), b'keep this save')
         self.assertIn('COMPILE_DEFINITIONS "fopen=hu086_nes_fopen"', (MAIN / 'CMakeLists.txt').read_text())
 
+    def test_video_surface_exists_before_core_framebuffer_and_owns_its_storage(self):
+        source = (MAIN / 'osd_port.c').read_text()
+        video = 'static int video_init(' + source.split('static int video_init(', 1)[1].split('\nvoid osd_getinput(', 1)[0]
+        state = '\n'.join(line for line in source.splitlines() if line.startswith('static bitmap_t *video_surface;'))
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t uint8;
+typedef struct { uint8 r, g, b; } rgb_t;
+typedef struct { int x, y, width, height; } rect_t;
+typedef struct { int width, height; uint8 *line[240]; uint8 data[256 * 240]; } bitmap_t;
+typedef struct {
+    const char *name;
+    int (*init)(int, int);
+    void (*shutdown)(void);
+    int (*set_mode)(int, int);
+    void (*set_palette)(rgb_t *);
+    void (*clear)(uint8);
+    bitmap_t *(*lock_write)(void);
+    void (*free_write)(int, rect_t *);
+    void (*custom_blit)(bitmap_t *, int, rect_t *);
+    bool invalidate;
+} viddriver_t;
+typedef struct { int default_width, default_height; viddriver_t *driver; } vidinfo_t;
+static bitmap_t *primary;
+static uint16_t palette[256];
+static bool fail_allocation;
+static unsigned created, destroyed, frames;
+bitmap_t *vid_getbuffer(void) { return primary; }
+bitmap_t *bmp_create(int width, int height, int overdraw) {
+    assert(width == 256 && height == 240 && overdraw == 0);
+    if (fail_allocation) return NULL;
+    bitmap_t *result = calloc(1, sizeof(*result));
+    assert(result);
+    result->width = width;
+    result->height = height;
+    for (int y = 0; y < height; y++) result->line[y] = result->data + y * width;
+    created++;
+    return result;
+}
+void bmp_destroy(bitmap_t **bitmap) {
+    assert(bitmap && *bitmap);
+    free(*bitmap);
+    *bitmap = NULL;
+    destroyed++;
+}
+void bmp_clear(bitmap_t *bitmap, uint8 color) {
+    assert(bitmap);
+    memset(bitmap->data, color, sizeof(bitmap->data));
+}
+static void hu086_nes_frame(const uint8_t *const *lines, const uint16_t *colors) {
+    assert(lines && colors);
+    frames++;
+}
+''' + state + '\n' + video + r'''
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    vidinfo_t info;
+    osd_getvideoinfo(&info);
+    assert(!vid_getbuffer());
+    assert(info.driver->init(320, 240) != 0 && created == 0);
+    if (!strcmp(argv[1], "oom")) {
+        fail_allocation = true;
+        assert(info.driver->init(256, 240) != 0);
+        assert(info.driver->lock_write() == NULL);
+        info.driver->shutdown();
+        assert(created == 0 && destroyed == 0);
+        return 0;
+    }
+    assert(info.driver->init(256, 240) == 0);
+    bitmap_t *surface = info.driver->lock_write();
+    assert(surface && surface->width == 256 && surface->height == 240);
+    assert(created == 1);
+    info.driver->clear(7);
+    assert(surface->data[0] == 7);
+    info.driver->free_write(-1, NULL);
+    assert(info.driver->set_mode(256, 240) == 0 && created == 1);
+    primary = bmp_create(256, 240, 0);
+    bmp_clear(primary, 0x55);
+    assert(info.driver->lock_write() == surface && surface != primary);
+    info.driver->clear(0);
+    assert(surface->data[0] == 0 && primary->data[0] == 0x55);
+    info.driver->custom_blit(primary, -1, NULL);
+    assert(frames == 1);
+    bmp_destroy(&primary);
+    info.driver->shutdown();
+    assert(info.driver->lock_write() == NULL && created == destroyed);
+    info.driver->shutdown();
+    assert(created == destroyed);
+    return 0;
+}
+'''
+        executable = self.root / 'video_surface'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(executable)],
+                       input=harness, text=True, check=True, capture_output=True)
+        for scenario in ('ready', 'oom'):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run([str(executable), scenario], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_next_press_preserves_button_edges_and_combined_inputs(self):
         source = (MAIN / 'main.c').read_text()
         function = 'static unsigned next_press(void)\n' + source.split(
