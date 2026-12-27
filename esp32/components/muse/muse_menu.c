@@ -776,6 +776,8 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
      * RAM to draw it turned. */
     const muse_button_hint_t *talk = &muse_board->talk_hint, *aux = &muse_board->aux_hint;
     bool aux_side = aux->align == LV_ALIGN_RIGHT_MID && !muse_board->flat_menu_hints;
+    bool split_hints = muse_board->keyboard && muse_board->flat_menu_hints && !small;
+    const lv_font_t *hint_font = split_hints ? muse_lang_montserrat(FONT_COMPACT) : font;
     int strip = aux_side ? lv_font_get_line_height(font) + 2 : 0;
 
     s_keys = xQueueCreate(8, sizeof(uint8_t));
@@ -838,8 +840,8 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
     muse_theme_set_style_bg_color(rule, lv_color_hex(COLOR_RULE), 0);
     lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, 0);
     lv_obj_align(rule, LV_ALIGN_BOTTOM_MID, 0, -hint_h);
-    int select = bar_slot(talk);
-    s_hint_down = label(s_root, font, COLOR_TEXT, "");
+    int select = split_hints ? 1 : bar_slot(talk);
+    s_hint_down = label(s_root, hint_font, COLOR_TEXT, "");
     if (aux_side) {
         /* Reads downwards, the arrow pointing down; centred on the icon's
          * spot so it stays put as the text changes. */
@@ -850,7 +852,7 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
         lv_obj_align(s_hint_down, LV_ALIGN_CENTER, (w - strip) / 2, aux->y);
     } else {
         s_down_text = muse_board->keyboard ? "Esc Back" : LV_SYMBOL_DOWN " Down";
-        int down = aux->align == LV_ALIGN_RIGHT_MID ? -1 : bar_slot(aux);
+        int down = split_hints || aux->align == LV_ALIGN_RIGHT_MID ? -1 : bar_slot(aux);
         /* Two buttons on one side (the ATK-DNESP32S3-BOX's K1 and K0, both
          * top right) put Down one place left of Select. */
         if (down == select) {
@@ -858,8 +860,17 @@ void muse_menu_build(lv_obj_t *parent, int w, int h)
         }
         align_on_bar(s_hint_down, down, pad);
     }
-    s_hint_select = label(s_root, font, COLOR_TEXT, "");
+    s_hint_select = label(s_root, hint_font, COLOR_TEXT, "");
     align_on_bar(s_hint_select, select, pad);
+    if (split_hints) {
+        int hint_w = (w - 6 * pad) / 2;
+        lv_obj_set_width(s_hint_down, hint_w);
+        lv_obj_set_width(s_hint_select, hint_w);
+        lv_label_set_long_mode(s_hint_down, LV_LABEL_LONG_MODE_WRAP);
+        lv_label_set_long_mode(s_hint_select, LV_LABEL_LONG_MODE_WRAP);
+        lv_obj_set_style_text_align(s_hint_down, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_style_text_align(s_hint_select, LV_TEXT_ALIGN_RIGHT, 0);
+    }
 }
 
 bool muse_menu_tick(float now)

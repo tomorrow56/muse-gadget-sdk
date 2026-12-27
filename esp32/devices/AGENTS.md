@@ -94,6 +94,8 @@ Verified on hardware: normal black-background display, PSRAM, microphone capture
 
 Known limitation: START+SELECT for two seconds requests factory through the standard verified OTA API, but the stock image was rejected with ESP_ERR_OTA_VALIDATE_FAILED and a signature error. The request did not switch or restart. Original bytes are preserved, but stock-launcher return and automatic reboot-to-launcher are NOT operational. Do not bypass image signatures, normal flash guards or health checks. A reboot still uses the original bootloader, which currently selects Muse; do not promise it will show the launcher. Keep further launcher work separate from this working voice port.
 
+Flat keyboard menus on non-compact screens use independent left/right footer columns, compact translated fonts and wrapping within each column. This fixes HU-086's overlapping centered/right-aligned hints while preserving existing layouts for non-keyboard and non-flat boards. The footer regression fails before the fix and passes afterward; the expanded targeted run passed 91 Python and 24 Node tests, and the HU-086 ESP-IDF v6.0.3 build passed. Device display verification is still pending; do not flash without fresh approval or change saved pairing/Wi-Fi/side-chat/volume settings.
+
 ## 1. Gather the facts
 
 Collect these before you write anything, and cite where each came from (the

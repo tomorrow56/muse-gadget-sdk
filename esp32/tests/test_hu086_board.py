@@ -103,6 +103,98 @@ int main(void) {
         self.assertTrue('esp_lcd_panel_invert_color(s_panel, true)' in BOARD.read_text(),
                         'HU-086 panel must enable inversion to avoid the reported negative image')
 
+    def test_flat_keyboard_footer_has_disjoint_text_bounds(self):
+        source = (ROOT / 'components/muse/muse_menu.c').read_text()
+        functions = ''
+        for name in ('static int bar_slot(', 'static void align_on_bar('):
+            start = source.index(name)
+            functions += source[start:source.index('\n}\n', start) + 3]
+        start = source.index('    lv_obj_t *rule = lv_obj_create(s_root);')
+        footer = source[start:source.index('\n}\n', start)]
+        code = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+enum { LV_ALIGN_BOTTOM_LEFT, LV_ALIGN_LEFT_MID, LV_ALIGN_BOTTOM_MID, LV_ALIGN_TOP_MID,
+       LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_RIGHT_MID, LV_ALIGN_TOP_RIGHT, LV_ALIGN_CENTER };
+enum { LV_OPA_COVER, LV_TEXT_ALIGN_LEFT, LV_TEXT_ALIGN_RIGHT, LV_LABEL_LONG_MODE_WRAP };
+#define COLOR_RULE 1
+#define COLOR_TEXT 2
+#define LV_SYMBOL_RIGHT ">"
+#define LV_SYMBOL_DOWN "v"
+typedef struct { int align, x, y; } muse_button_hint_t;
+typedef struct { int char_width; } lv_font_t;
+typedef struct { int align, x, width, text_align; const char *text; const lv_font_t *font; } lv_obj_t;
+static struct { bool keyboard; } board, *muse_board = &board;
+static lv_obj_t objects[4], root, *s_root = &root, *s_hint_down, *s_hint_select;
+static int count;
+static const char *s_down_text;
+static lv_obj_t *lv_obj_create(lv_obj_t *parent) {
+    lv_obj_t *o = &objects[count++]; memset(o, 0, sizeof(*o)); o->width = -1; return o;
+}
+static void lv_obj_remove_style_all(lv_obj_t *o) {}
+static void lv_obj_set_size(lv_obj_t *o, int w, int h) { o->width = w; }
+static void lv_obj_set_width(lv_obj_t *o, int w) { o->width = w; }
+static int lv_color_hex(int c) { return c; }
+static int lv_pct(int p) { return p; }
+static void muse_theme_set_style_bg_color(lv_obj_t *o, int c, int part) {}
+static void lv_obj_set_style_bg_opa(lv_obj_t *o, int c, int part) {}
+static void lv_obj_set_style_transform_rotation(lv_obj_t *o, int value, int part) {}
+static void lv_obj_set_style_transform_pivot_x(lv_obj_t *o, int value, int part) {}
+static void lv_obj_set_style_transform_pivot_y(lv_obj_t *o, int value, int part) {}
+static void lv_obj_set_style_text_align(lv_obj_t *o, int align, int part) { o->text_align = align; }
+static void lv_label_set_long_mode(lv_obj_t *o, int mode) { assert(mode == LV_LABEL_LONG_MODE_WRAP); }
+static void lv_obj_align(lv_obj_t *o, int align, int x, int y) { o->align = align; o->x = x; }
+static lv_obj_t *label(lv_obj_t *parent, const lv_font_t *font, int color, const char *text) {
+    lv_obj_t *o = lv_obj_create(parent); o->font = font; o->text = text; return o;
+}
+''' + functions + r'''
+static void build_footer(bool flat, bool keyboard) {
+    int w = 320, pad = 8, hint_h = 44, strip = 0;
+    bool small = false, aux_side = false;
+    bool split_hints = flat && keyboard && !small;
+    static const lv_font_t normal = {10}, compact = {7};
+    const lv_font_t *font = &normal, *hint_font = split_hints ? &compact : font;
+    static const muse_button_hint_t talk_icon = {LV_ALIGN_BOTTOM_RIGHT, -6, -6};
+    static const muse_button_hint_t aux_icon = {LV_ALIGN_TOP_RIGHT, -6, 6};
+    const muse_button_hint_t *talk = &talk_icon, *aux = &aux_icon;
+    (void)hint_font; (void)split_hints;
+    board.keyboard = keyboard; count = 0;
+''' + footer + r'''
+}
+static int width(lv_obj_t *o) { return o->width >= 0 ? o->width : (int)strlen(o->text) * o->font->char_width; }
+static int left(lv_obj_t *o) {
+    return o->align == LV_ALIGN_BOTTOM_LEFT ? o->x :
+           o->align == LV_ALIGN_BOTTOM_MID ? (320 - width(o)) / 2 + o->x : 320 - width(o) + o->x;
+}
+int main(void) {
+    const char *back[] = {"Esc Back", "Esc Cancel", "Back"};
+    const char *select[] = {"Enter Toggle", "Enter Power off", "Enter Change"};
+    for (size_t i = 0; i < 3; i++) {
+        build_footer(true, true);
+        s_hint_down->text = back[i]; s_hint_select->text = select[i];
+        assert(left(s_hint_down) >= 0 && left(s_hint_select) + width(s_hint_select) <= 320);
+        assert(left(s_hint_down) + width(s_hint_down) + 8 <= left(s_hint_select));
+        assert(s_hint_down->width > 0 && s_hint_select->width > 0);
+        assert(s_hint_down->text_align == LV_TEXT_ALIGN_LEFT && s_hint_select->text_align == LV_TEXT_ALIGN_RIGHT);
+    }
+    build_footer(false, true);
+    assert(s_hint_down->align == LV_ALIGN_BOTTOM_MID && s_hint_select->align == LV_ALIGN_BOTTOM_RIGHT);
+    assert(s_hint_down->width == -1 && s_hint_select->width == -1);
+    build_footer(true, false);
+    assert(s_hint_down->align == LV_ALIGN_BOTTOM_MID && s_hint_select->align == LV_ALIGN_BOTTOM_RIGHT);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / 'footer')
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                            '-Wno-unused-function', '-x', 'c', '-', '-o', exe], input=code, text=True, check=True)
+            result = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_bridge_requires_explicit_command_port(self):
         import importlib.util
         from types import SimpleNamespace
