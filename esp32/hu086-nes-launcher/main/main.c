@@ -236,6 +236,12 @@ static unsigned next_press(void)
     }
 }
 
+static void log_press(const char *context, unsigned press)
+{
+    ESP_LOGI("hu086.nes", "%s press=0x%02x GPIO45/48/47/21=%d/%d/%d/%d", context, press,
+             gpio_get_level(45), gpio_get_level(48), gpio_get_level(47), gpio_get_level(21));
+}
+
 static void select_rom(void)
 {
     if (!card) {
@@ -269,16 +275,22 @@ static void select_rom(void)
     for (;;) {
         hu086_text_screen(truncated ? "NES (first 96 files)" : "NES - SD card", rows, count, selected);
         unsigned press = next_press();
-        if (press & ((1u << 4) | (1u << 7))) return;
+        log_press("ROM", press);
+        if (press & ((1u << 4) | (1u << 7))) {
+            ESP_LOGI("hu086.nes", "ROM selection cancelled");
+            return;
+        }
         if (press & ((1u << 0) | (1u << 1))) selected = (selected + count - 1) % count;
         if (press & ((1u << 3) | (1u << 2))) selected = (selected + 1) % count;
         if (!(press & ((1u << 5) | (1u << 6)))) continue;
         char path[512];
         int length = snprintf(path, sizeof(path), "%s/%s", directory, entries[selected].name);
         if (length < 0 || (size_t)length >= sizeof(path) || !hu086_rom_valid(path)) {
+            ESP_LOGE("hu086.nes", "ROM validation rejected: selected=%u path_bytes=%d", (unsigned)selected, length);
             message("Unsupported/truncated ROM");
             continue;
         }
+        ESP_LOGI("hu086.nes", "ROM launch: %s", path);
         hu086_text_screen("", NULL, 0, 0);
         hu086_nes_run(path);
         message("NES stopped - restarting");
@@ -318,6 +330,7 @@ void app_main(void)
             ready = true;
         }
         unsigned press = next_press();
+        log_press("MENU", press);
         if (press & 15) selected ^= 1;
         if (!(press & ((1u << 5) | (1u << 6)))) continue;
         if (selected) start_muse(); else select_rom();

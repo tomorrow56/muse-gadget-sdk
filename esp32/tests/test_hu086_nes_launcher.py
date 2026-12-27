@@ -133,6 +133,43 @@ class Hu086NesLauncher(unittest.TestCase):
         self.assertEqual(canary.read_bytes(), b'keep this save')
         self.assertIn('COMPILE_DEFINITIONS "fopen=hu086_nes_fopen"', (MAIN / 'CMakeLists.txt').read_text())
 
+    def test_next_press_preserves_button_edges_and_combined_inputs(self):
+        source = (MAIN / 'main.c').read_text()
+        function = 'static unsigned next_press(void)\n' + source.split(
+            'static unsigned next_press(void)\n', 1)[1].split('\nstatic void ', 1)[0]
+        harness = r'''
+#include <assert.h>
+#define pdMS_TO_TICKS(value) (value)
+static const unsigned states[] = {0, 64, 64, 64, 0, 0, 64, 0, 32, 0, 16, 0, 128, 0, 80};
+static unsigned position;
+static unsigned hu086_buttons(void) {
+    assert(position < sizeof(states) / sizeof(*states));
+    return states[position++];
+}
+static void hu086_power_poll(void) {}
+static void vTaskDelay(int ticks) { assert(ticks == 10); }
+''' + function + r'''
+int main(void) {
+    const unsigned expected[] = {64, 64, 32, 16, 128, 80};
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(*expected); i++)
+        assert(next_press() == expected[i]);
+    return 0;
+}
+'''
+        executable = self.root / 'button_edges'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(executable)],
+                       input=harness, text=True, check=True, capture_output=True)
+        subprocess.run([str(executable)], check=True, capture_output=True)
+
+    def test_rom_selection_has_input_cancel_reject_and_launch_diagnostics(self):
+        source = (MAIN / 'main.c').read_text()
+        selection = source.split('static void select_rom(void)', 1)[1].split('static void start_muse(void)', 1)[0]
+        for diagnostic in ('log_press("ROM", press)', 'ROM selection cancelled', 'ROM validation rejected', 'ROM launch:'):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertIn(diagnostic, selection)
+        self.assertIn('log_press("MENU", press)', source)
+        self.assertIn('GPIO45/48/47/21=', source)
+
     def test_mount_never_formats_or_uses_stock_filesystems(self):
         source = (MAIN / 'main.c').read_text()
         self.assertIn('.format_if_mount_failed = false', source)
