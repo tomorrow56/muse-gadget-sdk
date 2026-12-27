@@ -53,12 +53,22 @@ def prepare(source, output):
     ppu.write_text(text)
     video = output / 'vid_drv.c'
     text = video.read_text()
+    old = 'primary_buffer = bmp_create(width, height, 0);'
+    if text.count(old) != 1:
+        raise SystemExit('Unexpected upstream primary framebuffer allocation')
+    text = text.replace(old, 'primary_buffer = bmp_create(width, height, 8);')
     for case in range(7, 0, -1):
         old = f'         case {case}:'
         if text.count(old) != 1:
             raise SystemExit('Unexpected upstream video transfer switch')
         text = text.replace(old, '         __attribute__((fallthrough)); ' + chr(92) + '\n' + old)
     video.write_text(text)
+    machine = output / 'nes/nes.c'
+    text = machine.read_text()
+    old = '      gui_frame(false);\n      return;'
+    if text.count(old) != 1:
+        raise SystemExit('Unexpected upstream skipped-frame input path')
+    machine.write_text(text.replace(old, '      gui_frame(false);\n      osd_getinput();\n      return;'))
 
 
 if __name__ == '__main__':

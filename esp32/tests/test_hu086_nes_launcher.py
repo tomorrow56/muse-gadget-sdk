@@ -1,8 +1,10 @@
 import ctypes
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,6 +134,129 @@ class Hu086NesLauncher(unittest.TestCase):
                 self.assertIsNone(open_file(path, mode))
         self.assertEqual(canary.read_bytes(), b'keep this save')
         self.assertIn('COMPILE_DEFINITIONS "fopen=hu086_nes_fopen"', (MAIN / 'CMakeLists.txt').read_text())
+
+    def test_prepared_core_preserves_ppu_fences_and_polls_input_on_skipped_frames(self):
+        port = (MAIN / 'osd_port.c').read_text()
+        input_handler = port.split('void osd_getinput(void)', 1)[1].split('void osd_getmouse', 1)[0]
+        self.assertIn('taskYIELD();', input_handler)
+        self.assertNotIn('vTaskDelay(', input_handler)
+        self.assertIn('vTaskPrioritySet(NULL, tskIDLE_PRIORITY)', port)
+        video = '''int vid_setmode(int width, int height)
+{
+   if (primary_buffer) bmp_destroy(&primary_buffer);
+   primary_buffer = bmp_create(width, height, 0);
+   if (!primary_buffer) return -1;
+   bmp_clear(primary_buffer, GUI_BLACK);
+   return 0;
+}
+static int vid_findmode
+'''
+        machine = '''static void system_video(bool draw)
+{
+   if (false == draw)
+   {
+      gui_frame(false);
+      return;
+   }
+   gui_frame(true);
+   vid_flush();
+   osd_getinput();
+}
+static void mem_trash
+'''
+        files = {
+            'COPYING.LGPL': '',
+            'src/pcx.h': 'typedef struct pcxheader_s { char bytes[128]; } pcxheader_t;',
+            'src/libsnss/libsnss.c': 'strncpy(&headerBytes[0], header->tag, TAG_LENGTH);',
+            'src/nes/nes_rom.c': '\n'.join(f'strncpy({destination}, {origin}, PATH_MAX);' for destination, origin in (
+                ('fn', 'rominfo->filename'), ('filename', 'rominfo->filename'),
+                ('romname', 'rominfo->filename'), ('romname', 'strrchr(rominfo->filename, PATH_SEP) + 1'))),
+            'src/nes/nesstate.c': 'strncpy(fn, machine->rominfo->filename, PATH_MAX - 4);\n' * 2,
+            'src/nes/nes_ppu.c': '\n'.join(f'      ppu.page[page_num++] = location;\n   case {case}:' for case in (4, 2, 1)),
+            'src/vid_drv.c': video + '\n'.join(f'         case {case}:' for case in range(7, 0, -1)),
+            'src/nes/nes.c': machine,
+        }
+        upstream, output = self.root / 'upstream', self.root / 'prepared'
+        for name, text in files.items():
+            path = upstream / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        prepare = runpy.run_path(str(PROJECT / 'prepare_nofrendo.py'))['prepare']
+        with patch('subprocess.check_output', side_effect=['f3df891e3099fb443c7d1de8a36fb1a0d24f880e', '']):
+            prepare(upstream, output)
+        video = (output / 'vid_drv.c').read_text().split('static int vid_findmode', 1)[0]
+        machine = (output / 'nes/nes.c').read_text().split('static void mem_trash', 1)[0]
+        harness = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define GUI_BLACK 0
+#define FENCE 32
+typedef struct {
+    int width, height, pitch;
+    size_t bytes;
+    uint8_t *storage, *data, *line[240];
+} bitmap_t;
+static bitmap_t *primary_buffer;
+static unsigned polls, draws, skips, flushes;
+static bitmap_t *bmp_create(int width, int height, int overdraw) {
+    assert(width == 256 && height == 240);
+    bitmap_t *bitmap = calloc(1, sizeof(*bitmap));
+    assert(bitmap);
+    bitmap->width = width;
+    bitmap->height = height;
+    bitmap->pitch = width + 2 * overdraw;
+    bitmap->bytes = bitmap->pitch * height;
+    bitmap->storage = malloc(bitmap->bytes + 2 * FENCE);
+    assert(bitmap->storage);
+    memset(bitmap->storage, 0xa5, bitmap->bytes + 2 * FENCE);
+    bitmap->data = bitmap->storage + FENCE;
+    for (int y = 0; y < height; y++) bitmap->line[y] = bitmap->data + overdraw + y * bitmap->pitch;
+    return bitmap;
+}
+static void bmp_destroy(bitmap_t **bitmap) {
+    free((*bitmap)->storage);
+    free(*bitmap);
+    *bitmap = NULL;
+}
+static void bmp_clear(bitmap_t *bitmap, uint8_t color) { memset(bitmap->data, color, bitmap->bytes); }
+static void gui_frame(bool draw) { if (draw) draws++; else skips++; }
+static void vid_flush(void) { flushes++; }
+static void osd_getinput(void) { polls++; }
+''' + video + machine + r'''
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    if (!strcmp(argv[1], "input")) {
+        for (int i = 0; i < 120; i++) system_video(false);
+        assert(polls == 120 && skips == 120 && flushes == 0);
+        system_video(true);
+        assert(polls == 121 && draws == 1 && flushes == 1);
+        return 0;
+    }
+    for (int scroll = 0; scroll < 8; scroll++) {
+        assert(vid_setmode(256, 240) == 0);
+        for (int y = 0; y < 240; y++) {
+            memset(primary_buffer->line[y] - scroll, 0x33, 33 * 8);
+            memset(primary_buffer->line[y] + 255, 0x77, 8);
+        }
+        for (int i = 0; i < FENCE; i++) {
+            assert(primary_buffer->storage[i] == 0xa5);
+            assert(primary_buffer->data[primary_buffer->bytes + i] == 0xa5);
+        }
+    }
+    bmp_destroy(&primary_buffer);
+    return 0;
+}
+'''
+        executable = self.root / 'ppu_fences'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(executable)],
+                       input=harness, text=True, check=True, capture_output=True)
+        for scenario in ('fences', 'input'):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run([str(executable), scenario], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_video_surface_exists_before_core_framebuffer_and_owns_its_storage(self):
         source = (MAIN / 'osd_port.c').read_text()

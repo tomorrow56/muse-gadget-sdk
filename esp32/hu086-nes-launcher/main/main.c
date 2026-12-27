@@ -132,11 +132,21 @@ void hu086_text_screen(const char *title, const char *const *rows, size_t count,
 
 void hu086_nes_frame(const uint8_t *const *lines, const uint16_t *palette)
 {
+    static unsigned frames;
+    static int64_t since;
     for (int y = 0; y < 240; y += 8) {
         for (int dy = 0; dy < 8; dy++) {
             for (int x = 0; x < 256; x++) band[dy * 256 + x] = palette[lines[y + dy][x]];
         }
         draw_band(32, y, 256, 8);
+    }
+    int64_t now = esp_timer_get_time();
+    if (!since) since = now;
+    frames++;
+    if (now - since >= 2000000) {
+        ESP_LOGI("hu086.nes", "NES video: %u frames in %u ms", frames, (unsigned)((now - since) / 1000));
+        since = now;
+        frames = 0;
     }
 }
 

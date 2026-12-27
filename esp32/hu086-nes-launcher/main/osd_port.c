@@ -126,6 +126,7 @@ void osd_getinput(void)
     hu086_power_poll();
     unsigned buttons = hu086_buttons();
     unsigned changed = buttons ^ previous;
+    if (changed) ESP_LOGI("hu086.nes", "GAME buttons=0x%02x", buttons);
     previous = buttons;
     for (unsigned i = 0; i < 8; i++) {
         if (!(changed & (1u << i))) continue;
@@ -139,7 +140,7 @@ void osd_getinput(void)
             main_quit();
         }
     } else chord_since = 0;
-    vTaskDelay(1);
+    taskYIELD();
 }
 
 void osd_getmouse(int *x, int *y, int *button) { *x = 0; *y = 0; *button = 0; }
