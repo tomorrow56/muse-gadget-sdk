@@ -142,6 +142,66 @@ int main(void) {
 
 
 class MuseAudioCodeclessMicTest(unittest.TestCase):
+    def test_initial_codec_open_enables_amp_after_applying_settings(self) -> None:
+        source = (MUSE / 'muse_audio.c').read_text()
+        code = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#define ESP_OK 0
+#define ESP_FAIL -1
+#define ESP_ERR_NO_MEM -2
+#define MUSE_AUDIO_RATE 16000
+#define CHANNELS 2
+#define HPF_HZ 80.0f
+#define ESP_RETURN_ON_FALSE(ok, err, tag, msg) do { if (!(ok)) return err; } while (0)
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+typedef int esp_err_t;
+static void *s_lock, *s_spk, *s_mic;
+static bool s_open, s_want_open, volume_set, gain_set;
+static float s_hpf_a;
+static size_t s_held_buf;
+static int open_result, amp_calls;
+static void *xSemaphoreCreateMutex(void) { return (void *)1; }
+static int board_audio_init(void **spk, void **mic) { *spk = (void *)1; *mic = NULL; return ESP_OK; }
+static int board_mic_read(void) { return ESP_OK; }
+static int mic_init(void) { return ESP_OK; }
+static int mic_power(bool on) { return ESP_OK; }
+static void audio_power(bool on) { assert(on && s_open && volume_set && gain_set); amp_calls++; }
+static struct {
+    int (*mic_init)(void);
+    int (*mic_power)(bool);
+    int (*audio_init)(void **, void **);
+    int (*mic_read)(void);
+    void (*audio_power)(bool);
+    bool i2s_ready_at_init;
+} board = { .audio_init = board_audio_init, .mic_read = board_mic_read, .audio_power = audio_power }, *muse_board = &board;
+static void codec_power(bool on) {}
+static int open_codecs(void) { if (open_result == ESP_OK) s_open = true; return open_result; }
+static void muse_audio_set_volume(int volume) { assert(!amp_calls && volume == 30); volume_set = true; }
+static void muse_audio_set_mic_gain(int gain) { assert(!amp_calls && gain == 30); gain_set = true; }
+static void speech_chain_init(void) {}
+static struct { size_t buf; } dma_budget(void) { return (typeof(dma_budget())){ .buf = 1 }; }
+''' + _function(source, 'muse_audio_init') + r'''
+static void reset(void) { s_open = volume_set = gain_set = false; amp_calls = 0; }
+int main(void) {
+    reset(); assert(muse_audio_init(30, 30) == ESP_OK); assert(amp_calls == 1);
+    reset(); open_result = ESP_ERR_NO_MEM; assert(muse_audio_init(30, 30) == ESP_OK); assert(!amp_calls);
+    reset(); open_result = ESP_FAIL; assert(muse_audio_init(30, 30) == ESP_FAIL); assert(!amp_calls);
+    reset(); open_result = ESP_OK; board.audio_power = NULL; assert(muse_audio_init(30, 30) == ESP_OK); assert(!amp_calls);
+    reset(); board.audio_power = audio_power; board.mic_init = mic_init; board.mic_power = mic_power;
+    assert(muse_audio_init(30, 30) == ESP_OK); assert(!amp_calls);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'amp'
+            subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                            '-x', 'c', '-', '-o', str(exe)], input=code, text=True, check=True)
+            result = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_mic_read_beside_a_speaker_codec_follows_the_applied_gain(self) -> None:
         cc = shlex.split(os.environ.get("CC", "cc"))
         if not cc or not shutil.which(cc[0]):

@@ -91,7 +91,14 @@
 /* Data partitions an owner change keeps by label, beside every app slot and the data partitions that hold firmware
  * state (otadata, PHY init data, NVS keys, eFuse emulation) or NVS (the Muse's own is wiped entry by entry; any other
  * is its vendor's): product parameters and vendors' own partitions. It erases every other data partition. */
+#if CONFIG_MUSE_BOARD_HU086
+#define MUSE_BOARD_KEEP_PARTITIONS "ffat", "model", "coredump",
+#else
+#define MUSE_BOARD_KEEP_PARTITIONS
+#endif
+
 #define MUSE_KEEP_PARTITIONS                                                                                    \
+    MUSE_BOARD_KEEP_PARTITIONS                                                                                  \
     "prod_data", "prod_bak",           /* partitions.csv, partitions_muse*.csv: product parameters */            \
     "spiffs",                          /* partitions_wg1200_dualboot.csv: WeatherXM's stock firmware */          \
     "lang_pack", "emote_gen",          /* partitions_opengnd_sku01.csv: OpenGND's assets */                      \

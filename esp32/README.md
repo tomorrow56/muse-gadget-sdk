@@ -380,6 +380,7 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 | 3.5 inch touch UI, push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/waveshare-p4-lcd35.md) |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 (experimental) | 4.3 inch touch UI, push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/waveshare-p4-lcd43.md) |
 | SpotPear ESP32-AI-1.28 v1.0 (experimental) | Round UI, BOOT push-to-talk, MAX98357A speaker and NP0557 mic | `tools/muse/board.sh build spotpear` |
+| HU-086 (experimental; isolated NVS, initial table update required) | 320×240 UI, A toggles voice recording, B menu, D-pad navigation, START selects, SELECT backs; PDM mic and NS4168 speaker; Japanese Google TTS and side-chat voice verified. Initial install: reviewed table sector at 0x8000 plus former app0 at 0xB10000; never full-flash; OTA disabled. Known limitation: the stock-launcher return request is rejected by signature validation; reboot-to-launcher is not implemented. | `tools/muse/board.sh build hu086` |
 | VIEWE SmartRing-Plus | UI, round touch, on-screen mic, settings, images | `tools/muse/board.sh build smartring-plus` |
 | M5Stack StickC Plus2 | UI, push-to-talk, two-button menu, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
 | Elecrow CrowPanel Advance 4.3 V1.3 | UI, touch, BOOT push-to-talk, settings, speaker and mic, images | `tools/muse/board.sh build crowpanel-43` |

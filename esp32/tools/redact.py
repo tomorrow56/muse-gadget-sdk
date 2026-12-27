@@ -51,6 +51,7 @@ def is_secret_key(key) -> bool:
 
 # An SDK token (mgst_ and base64url), however much of it is there.
 _SDK_TOKEN = re.compile(r"mgst_[A-Za-z0-9_-]{4,}")
+_GOOGLE_API_KEY = re.compile(r"AIza[A-Za-z0-9_-]{6,}")
 # Bearer credentials in a header or a log line.
 _BEARER = re.compile(r"\b(Bearer\s+(?:hatch_refresh:)?|hatch_refresh:)([A-Za-z0-9._~+/=-]{8,})")
 # "key": "value" for a secret key, in JSON text (also a record printed with repr()):
@@ -93,7 +94,8 @@ def redact_text(text: str) -> str:
     text = _CONSOLE_PASS.sub(lambda m: m.group(1) + _mask(m.group(2)), text)
     text = _CONSOLE_SET.sub(lambda m: m.group(1) + _mask(m.group(2)), text)
     text = _BEARER.sub(lambda m: m.group(1) + _mask(m.group(2)), text)
-    return _SDK_TOKEN.sub(lambda m: _mask(m.group(0)), text)
+    text = _SDK_TOKEN.sub(lambda m: _mask(m.group(0)), text)
+    return _GOOGLE_API_KEY.sub(lambda m: _mask(m.group(0)), text)
 
 
 def redact_bytes(data: bytes) -> bytes:

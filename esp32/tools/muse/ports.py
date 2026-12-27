@@ -97,6 +97,7 @@ USB = {
     "lcd128": CH343,
     "lcd349": USJ,
     "spotpear": USJ,
+    "hu086": CH340_7523,
     "vn183": USJ,
     "ai-passport": USJ,
     "p4lcd35": CH343,

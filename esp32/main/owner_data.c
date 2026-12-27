@@ -48,7 +48,7 @@
 #endif
 
 /* The Muse's NVS partition: on the WG1200 its own beside WeatherXM's (wxm_boot_mgr.c sends every nvs_open there). */
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_BOARD_HU086
 #define MUSE_NVS "muse_nvs"
 #else
 #define MUSE_NVS "nvs"

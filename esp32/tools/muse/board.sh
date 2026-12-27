@@ -43,7 +43,7 @@
 # ESP-Iris System Update bundle, never esptool (devices/README.md).
 set -uo pipefail
 umask 077   # build outputs, logs and images hold the SDK token: private
-cmd=${1:?build|flash|dir}; board=${2:?k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|cardputer-v11|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|p4lcd43|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01}
+cmd=${1:?build|flash|dir}; board=${2:?hu086|k10|s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|mosaico-video|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|cardputer-v11|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|stackchan|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|echoear|esp-vocat-1.2|p4lcd35|p4lcd43|rorolee|lcd19|smartring-plus|s3lcd35|wg1200|opengnd-sku01}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 case $board in
     s3)      profile=waveshare-s3-175c;    target=esp32s3 ;;
@@ -103,6 +103,7 @@ case $board in
     jc3248w535) profile=guition-jc3248w535; target=esp32s3 ;;
     lcd7) profile=waveshare-s3-lcd7; target=esp32s3 ;;
     spotpear) profile=spotpear-esp32-ai-128; target=esp32s3 ;;
+    hu086) profile=hu086; target=esp32s3 ;;
     lcd128) profile=waveshare-s3-lcd128; target=esp32s3 ;;
     lcd349) profile=waveshare-s3-lcd349; target=esp32s3 ;;
     vn183)   profile=vn-s3-183;            target=esp32s3 ;;
@@ -121,6 +122,10 @@ case $board in
     opengnd-sku01) profile=opengnd-sku01; target=esp32s3 ;;
     *) echo "unknown board $board"; exit 2 ;;
 esac
+if [ "$board" = hu086 ] && [ "$cmd" != build ] && [ "$cmd" != dir ]; then
+    echo "HU-086: full flashing is disabled to preserve the original applications. After explicit approval, initial installation needs the reviewed table sector at 0x8000 and padded former-app0 image at 0xB10000; never use generated flash_args." >&2
+    exit 2
+fi
 baud=${baud:-460800}
 if [ "$target" = esp32s31 ]; then
     # The S31 isn't in v6.0.3: Espressif's ESP-Mosaico pins master at 7b9cc1ac.
@@ -270,7 +275,7 @@ if [ "$cmd" = build ]; then
     # The log (and the lines printed from it) has any token masked.
     idf.py ${preview:-} -B $B -DIDF_TARGET=$target ${iris:-} -DSDKCONFIG=$B/sdkconfig \
         -DSDKCONFIG_DEFAULTS="$defaults" \
-        build 2>&1 | sed -E 's/mgst_[A-Za-z0-9_-]{6,}/mgst_<masked>/g' > "$log"; rc=${PIPESTATUS[0]}
+        build 2>&1 | sed -E 's/mgst_[A-Za-z0-9_-]{6,}/mgst_<masked>/g; s/AIza[A-Za-z0-9_-]{6,}/AIza<masked>/g' > "$log"; rc=${PIPESTATUS[0]}
     [ $rc -eq 0 ] && [ -n "${iris:-}" ] && { mosaico_fits && mosaico_bundle || rc=1; }
     # BLE builds that take updates over BLE (MCUmgr SMP): the same image in an
     # MCUboot envelope, for the Muse app or tools/mg_ble_client.py dfu.
@@ -279,7 +284,13 @@ if [ "$cmd" = build ]; then
     fi
     clean
     grep -E "error:|undefined reference" "$log" | head -20
-    tail -3 "$log"
+    if [ "$board" = hu086 ] && [ $rc -eq 0 ]; then
+        echo "HU-086 application: $B/muse-gadget.bin (app0 at 0xB10000 only)."
+        echo "Initial installation also requires the reviewed partition-table sector and padded app0 image; explicit approval is required."
+        echo "Do not use the generated full-flash commands or flash_args; they overwrite the stock applications."
+    else
+        tail -3 "$log"
+    fi
     [ $rc -eq 0 ] || echo "build log: $log"
     exit $rc
 fi

@@ -50,6 +50,7 @@ BUILDS = {
     "apps and avatar": ["CONFIG_MUSE_WASM_APPS", "CONFIG_MUSE_AVATAR_SYNC"],
     "face-only pixel pack": ["CONFIG_MUSE_PIXEL_AVATAR"],
     "WG1200": ["CONFIG_MUSE_BOARD_WXM_WG1200"],
+    "HU-086": ["CONFIG_MUSE_BOARD_HU086"],
     "Muse UI, wake word and photo notes": ["CONFIG_MUSE_ENABLED", "CONFIG_MUSE_WAKEWORD_ENABLE", "CONFIG_MUSE_PHOTO_NOTES"],
 }
 
@@ -127,7 +128,8 @@ class OwnerDataWipe(unittest.TestCase):
                 (stage / "apps_store_marks.inc").write_text(store_marks())
                 (stage / "app_passcode_forget.inc").write_text(passcode_forget())
                 exe = stage / "owner_data"
-                nvs = wg1200_nvs if "CONFIG_MUSE_BOARD_WXM_WG1200" in options else '"nvs"'
+                hu086 = "CONFIG_MUSE_BOARD_HU086" in options
+                nvs = wg1200_nvs if hu086 or "CONFIG_MUSE_BOARD_WXM_WG1200" in options else '"nvs"'
                 built = subprocess.run(
                     [*cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", *sanitizer_flags(), *marks,
                      f"-DMUSE_NVS={nvs}",
@@ -145,11 +147,19 @@ class OwnerDataWipe(unittest.TestCase):
                     self.assertTrue(ran.stdout.endswith("ok\n"), ran.stdout)
                     if not args and not options:
                         self.assertIn("a reset wipes apps=1 files=1 mg_queue=1", ran.stdout)
-                if options:
+                if options and not hu086:
                     continue
                 # Every partition table here, on the build that erases all of them itself: only the owner's go.
                 tables = sorted(ROOT.glob("partitions*.csv")) + sorted(ROOT.glob("devices/partitions*.csv"))
                 self.assertGreater(len(tables), 5)
+                hu_table = ROOT / "partitions_hu086.csv"
+                if not hu086:
+                    generic = subprocess.run([str(exe), "table", *table(hu_table)], capture_output=True, text=True,
+                                             timeout=60, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1"})
+                    self.assertEqual(generic.returncode, 0, generic.stdout + generic.stderr)
+                    self.assertEqual({line.split()[1] for line in generic.stdout.splitlines() if line.startswith("wiped ")},
+                                     {"ffat", "model", "coredump"})
+                tables = [hu_table] if hu086 else [csv for csv in tables if csv != hu_table]
                 for csv in tables:
                     rows = table(csv)
                     ran = subprocess.run([str(exe), "table", *rows], capture_output=True, text=True, timeout=60,
@@ -157,7 +167,8 @@ class OwnerDataWipe(unittest.TestCase):
                     self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
                     wiped = {line.split()[1] for line in ran.stdout.splitlines() if line.startswith("wiped ")}
                     labels = {row.split(":")[0] for row in rows}
-                    self.assertEqual(wiped, labels & OWNER_PARTITIONS,
+                    expected = set() if hu086 else labels & OWNER_PARTITIONS
+                    self.assertEqual(wiped, expected,
                                      f"{csv.name}: an owner change erases {sorted(wiped - OWNER_PARTITIONS)}; if it's "
                                      "the unit's or a vendor's, add it to MUSE_KEEP_PARTITIONS (muse_owner_keys.h)")
                 # A partition named as one with a wipe of its own but of another kind (a FAT "files") is no

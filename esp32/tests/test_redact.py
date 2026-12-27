@@ -91,6 +91,14 @@ class RedactTest(unittest.TestCase):
             for i in range(len(secret) - 5):
                 self.assertNotIn(secret[i:i + 6], text, f"a piece of a secret in: {text[:300]}")
 
+    def test_google_api_key_is_masked(self) -> None:
+        key = 'AIza' + 'x' * 35
+        for text in (key, 'X-Goog-Api-Key: ' + key,
+                     'CONFIG_MUSE_GOOGLE_TTS_API_KEY="' + key + '"'):
+            shown = redact.redact_text(text)
+            self.assertNotIn(key, shown)
+            self.assertIn('<redacted:', shown)
+
     def test_fingerprint(self) -> None:
         self.assertEqual(redact.fingerprint(None), "none")
         self.assertEqual(redact.fingerprint(""), "none")

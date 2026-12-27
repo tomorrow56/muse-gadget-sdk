@@ -77,6 +77,16 @@ class BoardShLogs(unittest.TestCase):
         self.assertIn("main/app.c:1:1: error: fake failure", p.stdout)   # the errors, from the log
         self.assertIn(f"build log: {log}", p.stdout)                      # and where the rest is
 
+    def test_google_api_key_is_not_written_to_build_logs(self):
+        key = 'AIza' + 'x' * 35
+        fake_idf = Path(self.env['PATH'].split(os.pathsep)[0]) / 'idf.py'
+        fake_idf.write_text(FAKE_IDF.replace('fake failure', 'fake failure ' + key))
+        p = self.board_sh('build', 's3')
+        self.assertEqual(p.returncode, 1)
+        shown = p.stdout + p.stderr + (self.build / 'muse_build.log').read_text()
+        self.assertNotIn(key, shown)
+        self.assertIn('AIza<masked>', shown)
+
     def test_a_flash_logs_in_its_build_directory(self):
         self.build.mkdir()
         (self.build / "flash_args").write_text("--flash-mode dio\n0x0 bootloader/bootloader.bin\n"

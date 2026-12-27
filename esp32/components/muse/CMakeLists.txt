@@ -297,6 +297,8 @@ if(CONFIG_MUSE_ENABLED)
         list(APPEND srcs "boards/board_guition_jc3248w535.c")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD7)
         list(APPEND srcs "boards/board_waveshare_s3_lcd7.c")
+    elseif(CONFIG_MUSE_BOARD_HU086)
+        list(APPEND srcs "boards/board_hu086.c" "boards/hu086_storage.c")
     elseif(CONFIG_MUSE_BOARD_SPOTPEAR_ESP32_AI_128)
         list(APPEND srcs "boards/board_spotpear_esp32_ai_128.c")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_LCD128)
@@ -436,6 +438,14 @@ idf_component_register(
     REQUIRES esp_driver_gpio esp_driver_i2c
     PRIV_REQUIRES ${muse_priv_requires}
 )
+
+if(CONFIG_MUSE_BOARD_HU086)
+    foreach(_hu086_nvs IN ITEMS nvs_flash_init nvs_flash_init_partition nvs_flash_init_partition_ptr
+            nvs_flash_erase nvs_flash_erase_partition nvs_flash_erase_partition_ptr
+            nvs_flash_deinit nvs_flash_deinit_partition nvs_open nvs_open_from_partition nvs_entry_find nvs_get_stats)
+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${_hu086_nvs}")
+    endforeach()
+endif()
 
 if(CONFIG_MUSE_BOARD_WXM_WG1200)
     target_link_options(${COMPONENT_LIB} INTERFACE

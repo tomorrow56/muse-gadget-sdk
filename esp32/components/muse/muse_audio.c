@@ -312,6 +312,9 @@ esp_err_t muse_audio_init(int volume, int mic_gain_db)
     }
     muse_audio_set_volume(volume);
     muse_audio_set_mic_gain(mic_gain_db);
+    if (!muse_board->mic_init && s_open && muse_board->audio_power) {
+        muse_board->audio_power(true);
+    }
     speech_chain_init();
 
     float rc = 1.0f / (2.0f * (float)M_PI * HPF_HZ);
