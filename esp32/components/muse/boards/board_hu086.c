@@ -21,6 +21,9 @@
 #include "muse_mem.h"
 #include "muse_press_order.h"
 #include "muse_restart.h"
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+#include "hu086_boot.h"
+#endif
 
 #define LCD_W 320
 #define LCD_H 240
@@ -213,8 +216,24 @@ static esp_err_t mic_read(int16_t *mono, size_t frames)
     return err != ESP_OK ? err : count == frames * sizeof(*mono) ? ESP_OK : ESP_ERR_INVALID_SIZE;
 }
 
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+static void return_to_menu_task(void *arg)
+{
+    (void)arg;
+    esp_err_t err = hu086_boot_menu_armed() ? ESP_OK : hu086_boot_return_menu();
+    if (err == ESP_OK) muse_restart_soon(MUSE_RESTART_OTHER);
+    else ESP_LOGE(TAG, "NES/Muse menu selection failed: %s", esp_err_to_name(err));
+    vTaskDelete(NULL);
+}
+#endif
+
 static void return_to_factory(void)
 {
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+    if (xTaskCreate(return_to_menu_task, "hu086_menu", 8192, NULL, 4, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "NES/Muse menu task allocation failed");
+    }
+#else
     const esp_partition_t *factory = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, "factory");
     if (!factory || factory->address != 0x10000 || factory->size != 0x400000) {
         ESP_LOGE(TAG, "original factory partition not found");
@@ -226,6 +245,7 @@ static void return_to_factory(void)
         return;
     }
     muse_restart_soon(MUSE_RESTART_OTHER);
+#endif
 }
 
 static unsigned poll_buttons(void)

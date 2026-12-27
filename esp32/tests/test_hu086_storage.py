@@ -31,6 +31,11 @@ class Hu086Storage(unittest.TestCase):
 #define ESP_PARTITION_SUBTYPE_DATA_NVS 2
 #define ESP_IMAGE_VERIFY_SILENT 0
 #define NVS_DEFAULT_PART_NAME "nvs"
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+#define TEST_APP_SIZE 0x370000
+#else
+#define TEST_APP_SIZE 0x3f0000
+#endif
 typedef int esp_err_t;
 typedef int nvs_open_mode_t;
 typedef int nvs_handle_t;
@@ -46,7 +51,7 @@ typedef struct {
 typedef struct { uint32_t image_len; } esp_image_metadata_t;
 typedef struct { uint32_t offset, size; } esp_partition_pos_t;
 static esp_partition_t running = {
-    .type = 0, .subtype = 16, .address = 0xb10000, .size = 0x3f0000,
+    .type = 0, .subtype = 16, .address = 0xb10000, .size = TEST_APP_SIZE,
     .erase_size = 0x1000, .label = "app0",
 };
 static const esp_partition_t *esp_partition_find_first(int type, int subtype, const char *label) {
@@ -61,7 +66,7 @@ static unsigned char stock_nvs[0x5000], private_nvs[0x10000];
 static void vTaskDelay(int ticks) { (void)ticks; }
 static const esp_partition_t *esp_ota_get_running_partition(void) { return &running; }
 static int esp_image_verify(int mode, const esp_partition_pos_t *pos, esp_image_metadata_t *metadata) {
-    assert(mode == ESP_IMAGE_VERIFY_SILENT && pos->offset == 0xb10000 && pos->size == 0x3f0000);
+    assert(mode == ESP_IMAGE_VERIFY_SILENT && pos->offset == 0xb10000 && pos->size == TEST_APP_SIZE);
     metadata->image_len = image_len;
     return verify_error;
 }
@@ -99,7 +104,8 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "size")) running.size = 0x800000;
     if (!strcmp(argv[1], "encrypted")) running.encrypted = true;
     if (!strcmp(argv[1], "readonly")) running.readonly = true;
-    if (!strcmp(argv[1], "large")) image_len = 0x3f0000;
+    if (!strcmp(argv[1], "large")) image_len = TEST_APP_SIZE;
+    if (!strcmp(argv[1], "other-layout")) running.size = TEST_APP_SIZE == 0x370000 ? 0x3f0000 : 0x370000;
     if (!strcmp(argv[1], "empty")) image_len = 0;
     if (!strcmp(argv[1], "verify")) verify_error = ESP_FAIL;
     if (strcmp(argv[1], "valid")) {
@@ -137,11 +143,13 @@ int main(int argc, char **argv) {
 '''
         with tempfile.TemporaryDirectory() as tmp:
             exe = str(Path(tmp) / 'storage')
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', exe],
-                           input=code, text=True, check=True)
-            for scenario in ('valid', 'address', 'size', 'encrypted', 'readonly', 'large', 'empty', 'verify'):
-                with self.subTest(scenario=scenario):
-                    subprocess.run([exe, scenario], check=True)
+            for nes in (0, 1):
+                subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                                f'-DCONFIG_MUSE_HU086_NES_LAUNCHER={nes}', '-x', 'c', '-', '-o', exe],
+                               input=code, text=True, check=True)
+                for scenario in ('valid', 'address', 'size', 'other-layout', 'encrypted', 'readonly', 'large', 'empty', 'verify'):
+                    with self.subTest(nes=nes, scenario=scenario):
+                        subprocess.run([exe, scenario], check=True)
 
 
 if __name__ == '__main__':

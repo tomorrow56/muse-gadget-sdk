@@ -1,0 +1,11 @@
+set(srcs)
+if(CONFIG_MUSE_HU086_NES_LAUNCHER OR HU086_NES_STANDALONE)
+    list(APPEND srcs "hu086_boot.c")
+endif()
+idf_component_register(SRCS ${srcs} INCLUDE_DIRS "."
+    REQUIRES app_update bootloader_support esp_app_format)
+if(CONFIG_MUSE_HU086_NES_LAUNCHER)
+    foreach(api esp_ota_mark_app_valid_cancel_rollback esp_ota_mark_app_invalid_rollback esp_ota_mark_app_invalid_rollback_and_reboot)
+        target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=${api}")
+    endforeach()
+endif()

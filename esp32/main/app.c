@@ -16,6 +16,10 @@
 
 #include "muse_restart.h"
 #include "muse_bootguard.h"
+#include "sdkconfig.h"
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+#include "hu086_boot.h"
+#endif
 #include "app.h"
 #include "stack_monitor.h"
 
@@ -6837,6 +6841,11 @@ static void ota_verify_task(void *arg) {
                 atomic_store(&s_ota_pending_verify, false);
                 ESP_LOGI(TAG, "OTA image validated (control WS up)");
                 ota_verify_forget();
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+                esp_err_t menu_err = hu086_boot_arm_menu();
+                if (menu_err != ESP_OK) ESP_LOGE(TAG, "HU-086 next-boot menu not armed: %s", esp_err_to_name(menu_err));
+                else ESP_LOGI(TAG, "HU-086 next boot: NES/Muse menu");
+#endif
             } else {
                 ESP_LOGE(TAG, "esp_ota_mark_app_valid_cancel_rollback failed");
             }
@@ -7322,7 +7331,11 @@ void app_run(void) {
     if (!atomic_load(&s_ota_pending_verify)) {
         ota_verify_forget();   // an update that never booted
     }
+#if CONFIG_MUSE_HU086_NES_LAUNCHER
+    xTaskCreate(ota_verify_task, "ota_verify", 8192, NULL, 4, NULL);
+#else
     xTaskCreate(ota_verify_task, "ota_verify", 4096, NULL, 4, NULL);
+#endif
 
     // A setup marker that can't be read is neither set up nor unset: the boot holds the setup (boot_setup_reading()).
     bool setup_complete = boot_setup_reading() == CONFIG_SETUP_DONE;

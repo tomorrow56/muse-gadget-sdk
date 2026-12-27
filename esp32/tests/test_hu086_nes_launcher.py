@@ -1,0 +1,159 @@
+import ctypes
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = ROOT / 'hu086-nes-launcher'
+MAIN = PROJECT / 'main'
+
+
+class Entry(ctypes.Structure):
+    _fields_ = [('name', ctypes.c_char * 256)]
+
+
+class Hu086NesLauncher(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build = tempfile.TemporaryDirectory()
+        library = Path(cls.build.name) / 'rom_files.so'
+        subprocess.run([
+            'cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC',
+            str(MAIN / 'rom_files.c'), '-o', str(library),
+        ], check=True, capture_output=True)
+        cls.lib = ctypes.CDLL(str(library))
+        cls.lib.hu086_rom_filename.argtypes = [ctypes.c_char_p]
+        cls.lib.hu086_rom_filename.restype = ctypes.c_bool
+        cls.lib.hu086_rom_valid.argtypes = [ctypes.c_char_p]
+        cls.lib.hu086_rom_valid.restype = ctypes.c_bool
+        cls.lib.hu086_rom_list.argtypes = [ctypes.c_char_p, ctypes.POINTER(Entry), ctypes.c_size_t, ctypes.POINTER(ctypes.c_bool)]
+        cls.lib.hu086_rom_list.restype = ctypes.c_int
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.build.cleanup()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def rom(self, name='test.nes', flags6=0, flags7=0, truncate=0):
+        header = b'NES\x1a' + bytes([1, 1, flags6, flags7]) + bytes(8)
+        data = header + bytes((512 if flags6 & 4 else 0) + 16384 + 8192)
+        path = self.root / name
+        path.write_bytes(data[:-truncate] if truncate else data)
+        return str(path).encode()
+
+    def test_nes_extension_is_case_insensitive(self):
+        for name in (b'game.nes', b'GAME.NES', b'game.Nes'):
+            self.assertTrue(self.lib.hu086_rom_filename(name))
+
+    def test_short_hidden_and_path_names_are_rejected(self):
+        for name in (None, b'', b'a', b'.nes', b'.hidden.nes', b'game.nes.zip', b'../game.nes', b'a/game.nes', b'a\\game.nes'):
+            with self.subTest(name=name):
+                self.assertFalse(self.lib.hu086_rom_filename(name))
+
+    def test_overlong_name_is_rejected(self):
+        self.assertFalse(self.lib.hu086_rom_filename(b'a' * 252 + b'.nes'))
+
+    def test_ines_rom_is_accepted(self):
+        self.assertTrue(self.lib.hu086_rom_valid(self.rom()))
+
+    def test_ines_trainer_is_accepted(self):
+        self.assertTrue(self.lib.hu086_rom_valid(self.rom(flags6=4)))
+
+    def test_truncated_payload_is_rejected(self):
+        self.assertFalse(self.lib.hu086_rom_valid(self.rom(truncate=1)))
+
+    def test_nes2_and_unsupported_console_headers_are_rejected(self):
+        for flags in (8, 1, 2, 4):
+            with self.subTest(flags=flags):
+                self.assertFalse(self.lib.hu086_rom_valid(self.rom(flags7=flags)))
+
+    def test_invalid_magic_is_rejected_without_modifying_file(self):
+        path = self.root / 'not.nes'
+        data = b'not a cartridge' + bytes(24577)
+        path.write_bytes(data)
+        self.assertFalse(self.lib.hu086_rom_valid(str(path).encode()))
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_empty_prg_is_rejected(self):
+        path = self.root / 'empty.nes'
+        path.write_bytes(b'NES\x1a' + bytes(12))
+        self.assertFalse(self.lib.hu086_rom_valid(str(path).encode()))
+
+    def test_size_limit_and_directories_are_rejected(self):
+        path = self.root / 'huge.nes'
+        with path.open('wb') as file:
+            file.write(b'NES\x1a' + bytes([1, 1]) + bytes(10))
+            file.truncate(2 * 1024 * 1024 + 1)
+        self.assertFalse(self.lib.hu086_rom_valid(str(path).encode()))
+        self.assertFalse(self.lib.hu086_rom_valid(str(self.root).encode()))
+
+    def test_listing_filters_and_sorts(self):
+        for name in ('Zelda.nes', 'alpha.NES', 'notes.txt', '.hidden.nes'):
+            (self.root / name).write_bytes(b'')
+        (self.root / 'folder.nes').mkdir()
+        entries = (Entry * 8)()
+        truncated = ctypes.c_bool()
+        count = self.lib.hu086_rom_list(str(self.root).encode(), entries, 8, ctypes.byref(truncated))
+        self.assertEqual([entries[i].name for i in range(count)], [b'alpha.NES', b'Zelda.nes'])
+        self.assertFalse(truncated.value)
+
+    def test_listing_capacity_is_bounded_and_reported(self):
+        for i in range(6):
+            (self.root / f'{i}.nes').write_bytes(b'')
+        entries = (Entry * 2)()
+        truncated = ctypes.c_bool()
+        count = self.lib.hu086_rom_list(str(self.root).encode(), entries, 2, ctypes.byref(truncated))
+        self.assertEqual(count, 2)
+        self.assertTrue(truncated.value)
+
+    def test_missing_directory_is_reported(self):
+        entries = (Entry * 1)()
+        truncated = ctypes.c_bool()
+        self.assertEqual(self.lib.hu086_rom_list(str(self.root / 'missing').encode(), entries, 1, ctypes.byref(truncated)), -1)
+
+    def test_emulator_file_access_is_read_only_and_sd_scoped(self):
+        open_file = self.lib.hu086_nes_fopen
+        open_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        open_file.restype = ctypes.c_void_p
+        canary = self.root / 'existing.sav'
+        canary.write_bytes(b'keep this save')
+        for path, mode in (
+            (b'/sdcard/game.sav', b'wb'), (b'/sdcard/game.sav', b'r+'),
+            (b'/sdcard/game.sav', b'a'), (b'/ffat/game.nes', b'rb'),
+            (str(canary).encode(), b'wb'), (None, b'rb'), (b'/sdcard/game.nes', None),
+        ):
+            with self.subTest(path=path, mode=mode):
+                self.assertIsNone(open_file(path, mode))
+        self.assertEqual(canary.read_bytes(), b'keep this save')
+        self.assertIn('COMPILE_DEFINITIONS "fopen=hu086_nes_fopen"', (MAIN / 'CMakeLists.txt').read_text())
+
+    def test_mount_never_formats_or_uses_stock_filesystems(self):
+        source = (MAIN / 'main.c').read_text()
+        self.assertIn('.format_if_mount_failed = false', source)
+        self.assertIn('slot.width = 1', source)
+        for pin in ('slot.clk = 10', 'slot.cmd = 9', 'slot.d0 = 11'):
+            self.assertIn(pin, source)
+        for forbidden in ('nvs_flash_erase', 'esp_partition_erase_range', '"/ffat"', '"/model"'):
+            self.assertNotIn(forbidden, source)
+
+    def test_signature_checks_and_rollback_are_enabled(self):
+        config = (PROJECT / 'sdkconfig.defaults').read_text()
+        for name in ('SECURE_SIGNED_APPS_NO_SECURE_BOOT', 'SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT', 'SECURE_BOOT_BUILD_SIGNED_BINARIES', 'BOOTLOADER_APP_ROLLBACK_ENABLE'):
+            self.assertIn(f'CONFIG_{name}=y', config)
+        self.assertIn('hu086_boot_select_muse()', (MAIN / 'main.c').read_text())
+        self.assertIn('esp_ota_set_boot_partition(target)', (ROOT / 'components/hu086_boot/hu086_boot.c').read_text())
+
+    def test_offline_project_blocks_flash_targets(self):
+        source = (PROJECT / 'CMakeLists.txt').read_text()
+        self.assertIn('flash app-flash bootloader-flash partition-table-flash erase-flash', source)
+        self.assertIn('add_dependencies(${target} hu086_refuse_flash)', source)
+
+
+if __name__ == '__main__':
+    unittest.main()

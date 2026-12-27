@@ -51,6 +51,7 @@ BUILDS = {
     "face-only pixel pack": ["CONFIG_MUSE_PIXEL_AVATAR"],
     "WG1200": ["CONFIG_MUSE_BOARD_WXM_WG1200"],
     "HU-086": ["CONFIG_MUSE_BOARD_HU086"],
+    "HU-086 NES/Muse": ["CONFIG_MUSE_BOARD_HU086", "CONFIG_MUSE_HU086_NES_LAUNCHER"],
     "Muse UI, wake word and photo notes": ["CONFIG_MUSE_ENABLED", "CONFIG_MUSE_WAKEWORD_ENABLE", "CONFIG_MUSE_PHOTO_NOTES"],
 }
 
@@ -152,14 +153,15 @@ class OwnerDataWipe(unittest.TestCase):
                 # Every partition table here, on the build that erases all of them itself: only the owner's go.
                 tables = sorted(ROOT.glob("partitions*.csv")) + sorted(ROOT.glob("devices/partitions*.csv"))
                 self.assertGreater(len(tables), 5)
-                hu_table = ROOT / "partitions_hu086.csv"
+                hu_tables = [ROOT / "partitions_hu086.csv", ROOT / "partitions_hu086_nes.csv"]
                 if not hu086:
-                    generic = subprocess.run([str(exe), "table", *table(hu_table)], capture_output=True, text=True,
-                                             timeout=60, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1"})
-                    self.assertEqual(generic.returncode, 0, generic.stdout + generic.stderr)
-                    self.assertEqual({line.split()[1] for line in generic.stdout.splitlines() if line.startswith("wiped ")},
-                                     {"ffat", "model", "coredump"})
-                tables = [hu_table] if hu086 else [csv for csv in tables if csv != hu_table]
+                    for hu_table in hu_tables:
+                        generic = subprocess.run([str(exe), "table", *table(hu_table)], capture_output=True, text=True,
+                                                 timeout=60, env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1"})
+                        self.assertEqual(generic.returncode, 0, generic.stdout + generic.stderr)
+                        self.assertEqual({line.split()[1] for line in generic.stdout.splitlines() if line.startswith("wiped ")},
+                                         {"ffat", "model", "coredump"})
+                tables = hu_tables if hu086 else [csv for csv in tables if csv not in hu_tables]
                 for csv in tables:
                     rows = table(csv)
                     ran = subprocess.run([str(exe), "table", *rows], capture_output=True, text=True, timeout=60,

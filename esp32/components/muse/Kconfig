@@ -501,6 +501,15 @@ menu "Muse"
             mount costs a task, time on the bus the e-paper shares, and parsing
             whatever card is inserted. Turn it on for a feature that uses it.
 
+    config MUSE_HU086_NES_LAUNCHER
+        bool "Use the HU-086 signed NES/Muse menu layout"
+        depends on MUSE_BOARD_HU086
+        default n
+        help
+            Use the separate 512 KiB signed NES/menu slot and a 0x370000
+            Muse slot. Requires partitions_hu086_nes.csv. After normal Muse
+            health validation, select the menu for the next boot.
+
     # The Muse tools' serial port: the console UART behind the board's USB
     # bridge, where the chip's own USB Serial/JTAG isn't wired to a connector
     # (the Watcher's USB-C goes to a CH342) or the chip has none.
