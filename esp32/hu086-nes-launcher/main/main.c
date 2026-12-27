@@ -25,6 +25,7 @@
 #include "noftypes.h"
 #include "gui_elem.h"
 
+enum { LCD_BAND_ROWS = 16 };
 static const int pins[] = {18, 8, 46, 14, 45, 48, 47, 21};
 static esp_lcd_panel_handle_t panel;
 static SemaphoreHandle_t dma_done;
@@ -66,12 +67,12 @@ void hu086_display_init(void)
     ESP_ERROR_CHECK(gpio_set_direction(2, GPIO_MODE_INPUT));
     ESP_ERROR_CHECK(gpio_set_pull_mode(2, GPIO_PULLUP_ONLY));
     dma_done = xSemaphoreCreateBinary();
-    band = heap_caps_malloc(320 * 8 * sizeof(*band), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    band = heap_caps_malloc(320 * LCD_BAND_ROWS * sizeof(*band), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     screen = heap_caps_malloc(320 * 240 * sizeof(*screen), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     ESP_ERROR_CHECK(dma_done && band && screen ? ESP_OK : ESP_ERR_NO_MEM);
     spi_bus_config_t bus = {
         .mosi_io_num = 39, .miso_io_num = -1, .sclk_io_num = 40,
-        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = 320 * 8 * 2,
+        .quadwp_io_num = -1, .quadhd_io_num = -1, .max_transfer_sz = 320 * LCD_BAND_ROWS * 2,
     };
     ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO));
     esp_lcd_panel_io_handle_t io;
@@ -124,29 +125,33 @@ void hu086_text_screen(const char *title, const char *const *rows, size_t count,
         text_at(25, 40 + (int)(i - first) * 20, rows[i], 2, i == selected ? 0xffe0 : 0xffff);
     }
     if (count) text_at(10, 228, "A/START:Select  B/SELECT:Back", 1, 0xffff);
-    for (int y = 0; y < 240; y += 8) {
-        memcpy(band, screen + y * 320, 320 * 8 * sizeof(*band));
-        draw_band(0, y, 320, 8);
+    for (int y = 0; y < 240; y += LCD_BAND_ROWS) {
+        memcpy(band, screen + y * 320, 320 * LCD_BAND_ROWS * sizeof(*band));
+        draw_band(0, y, 320, LCD_BAND_ROWS);
     }
 }
 
 void hu086_nes_frame(const uint8_t *const *lines, const uint16_t *palette)
 {
     static unsigned frames;
-    static int64_t since;
-    for (int y = 0; y < 240; y += 8) {
-        for (int dy = 0; dy < 8; dy++) {
+    static int64_t since, draw_us;
+    int64_t started = esp_timer_get_time();
+    if (!since) since = started;
+    for (int y = 0; y < 240; y += LCD_BAND_ROWS) {
+        for (int dy = 0; dy < LCD_BAND_ROWS; dy++) {
             for (int x = 0; x < 256; x++) band[dy * 256 + x] = palette[lines[y + dy][x]];
         }
-        draw_band(32, y, 256, 8);
+        draw_band(32, y, 256, LCD_BAND_ROWS);
     }
     int64_t now = esp_timer_get_time();
-    if (!since) since = now;
+    draw_us += now - started;
     frames++;
     if (now - since >= 2000000) {
-        ESP_LOGI("hu086.nes", "NES video: %u frames in %u ms", frames, (unsigned)((now - since) / 1000));
+        ESP_LOGI("hu086.nes", "NES video: %u frames in %u ms, draw avg=%u us", frames,
+                 (unsigned)((now - since) / 1000), (unsigned)(draw_us / frames));
         since = now;
         frames = 0;
+        draw_us = 0;
     }
 }
 

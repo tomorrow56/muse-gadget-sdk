@@ -135,12 +135,125 @@ class Hu086NesLauncher(unittest.TestCase):
         self.assertEqual(canary.read_bytes(), b'keep this save')
         self.assertIn('COMPILE_DEFINITIONS "fopen=hu086_nes_fopen"', (MAIN / 'CMakeLists.txt').read_text())
 
+    def test_emulation_preempts_idle_and_transfers_complete_frames_in_fifteen_bands(self):
+        port = (MAIN / 'osd_port.c').read_text()
+        run = 'void hu086_nes_run(' + port.split('void hu086_nes_run(', 1)[1]
+        main = (MAIN / 'main.c').read_text()
+        self.assertIn('enum { LCD_BAND_ROWS = 16 };', main)
+        self.assertIn('band = heap_caps_malloc(320 * LCD_BAND_ROWS * sizeof(*band), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)', main)
+        self.assertIn('.max_transfer_sz = 320 * LCD_BAND_ROWS * 2', main)
+        frame = 'void hu086_nes_frame(' + main.split('void hu086_nes_frame(', 1)[1].split('\nunsigned hu086_buttons', 1)[0]
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#define ESP_LOGI(tag, ...) ((void)(tag), (void)printf(__VA_ARGS__))
+#define tskIDLE_PRIORITY 0
+#define LCD_BAND_ROWS 16
+typedef unsigned UBaseType_t;
+static UBaseType_t priority = 3;
+static unsigned runs, shutdowns, bands;
+static uint16_t band[320 * LCD_BAND_ROWS];
+static uint8_t pixels[240][256];
+static uint16_t colors[256];
+static UBaseType_t uxTaskPriorityGet(void *task) { assert(!task); return priority; }
+static void vTaskPrioritySet(void *task, UBaseType_t value) { assert(!task); priority = value; }
+static int nofrendo_main(int argc, char **argv) {
+    assert(argc == 1 && !strcmp(argv[0], "/sdcard/game.nes"));
+    assert(priority == tskIDLE_PRIORITY + 1 && priority < 4);
+    runs++;
+    return 0;
+}
+static void osd_shutdown(void) { assert(priority == 1); shutdowns++; }
+static int64_t esp_timer_get_time(void) { static int64_t now; return ++now * 1000; }
+static void draw_band(int x, int y, int width, int height) {
+    assert(x == 32 && y == (int)bands * 16 && width == 256 && height == 16);
+    for (int dy = 0; dy < height; dy++)
+        for (int px = 0; px < width; px++) assert(band[dy * width + px] == colors[pixels[y + dy][px]]);
+    bands++;
+}
+''' + run + frame + r'''
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    if (!strcmp(argv[1], "priority")) {
+        hu086_nes_run("/sdcard/game.nes");
+        assert(priority == 3 && runs == 1 && shutdowns == 1);
+        return 0;
+    }
+    const uint8_t *lines[240];
+    for (int i = 0; i < 256; i++) colors[i] = (uint16_t)(0x4100 + i);
+    for (int y = 0; y < 240; y++) {
+        lines[y] = pixels[y];
+        for (int x = 0; x < 256; x++) pixels[y][x] = (uint8_t)(y * 3 + x);
+    }
+    hu086_nes_frame(lines, colors);
+    assert(bands == 15);
+    return 0;
+}
+'''
+        executable = self.root / 'frame_scheduling'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(executable)],
+                       input=harness, text=True, check=True, capture_output=True)
+        for scenario in ('priority', 'pixels'):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run([str(executable), scenario], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_emulation_yield_bounds_idle_starvation_without_sleeping_every_frame(self):
+        port = (MAIN / 'osd_port.c').read_text()
+        function = 'static void emulation_yield(' + port.split('static void emulation_yield(', 1)[1].split('\nvoid *mem_alloc', 1)[0]
+        self.assertIn('last_idle_tick = xTaskGetTickCount();', port.split('int osd_init(void)', 1)[1])
+        harness = r'''
+#include <assert.h>
+#include <stdint.h>
+typedef uint32_t TickType_t;
+#define pdMS_TO_TICKS(value) ((value) / 10)
+static TickType_t now, last_idle_tick;
+static unsigned sleeps;
+static TickType_t xTaskGetTickCount(void) { return now; }
+static void vTaskDelay(TickType_t ticks) { assert(ticks == 1); now += ticks; sleeps++; }
+''' + function + r'''
+int main(void) {
+    last_idle_tick = now = 100;
+    for (int i = 0; i < 120; i++) emulation_yield();
+    assert(sleeps == 0);
+    now = 101;
+    emulation_yield();
+    assert(sleeps == 0);
+    now = 102;
+    emulation_yield();
+    assert(sleeps == 1 && now == 103 && last_idle_tick == 103);
+    now = 104;
+    emulation_yield();
+    assert(sleeps == 1);
+    now = 105;
+    emulation_yield();
+    assert(sleeps == 2 && last_idle_tick == 106);
+    last_idle_tick = now = UINT32_MAX - 1;
+    emulation_yield();
+    now = UINT32_MAX;
+    emulation_yield();
+    assert(sleeps == 2);
+    now = 0;
+    emulation_yield();
+    assert(sleeps == 3 && now == 1 && last_idle_tick == 1);
+    for (int i = 0; i < 120; i++) emulation_yield();
+    assert(sleeps == 3);
+    return 0;
+}
+'''
+        executable = self.root / 'idle_budget'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(executable)],
+                       input=harness, text=True, check=True, capture_output=True)
+        subprocess.run([str(executable)], cwd=self.root, check=True, capture_output=True)
+
     def test_prepared_core_preserves_ppu_fences_and_polls_input_on_skipped_frames(self):
         port = (MAIN / 'osd_port.c').read_text()
         input_handler = port.split('void osd_getinput(void)', 1)[1].split('void osd_getmouse', 1)[0]
-        self.assertIn('taskYIELD();', input_handler)
+        self.assertIn('emulation_yield();', input_handler)
         self.assertNotIn('vTaskDelay(', input_handler)
-        self.assertIn('vTaskPrioritySet(NULL, tskIDLE_PRIORITY)', port)
         video = '''int vid_setmode(int width, int height)
 {
    if (primary_buffer) bmp_destroy(&primary_buffer);
@@ -289,6 +402,9 @@ static bitmap_t *primary;
 static uint16_t palette[256];
 static bool fail_allocation;
 static unsigned created, destroyed, frames;
+typedef uint32_t TickType_t;
+static TickType_t last_idle_tick;
+static TickType_t xTaskGetTickCount(void) { return 4242; }
 bitmap_t *vid_getbuffer(void) { return primary; }
 bitmap_t *bmp_create(int width, int height, int overdraw) {
     assert(width == 256 && height == 240 && overdraw == 0);
@@ -344,7 +460,7 @@ int main(int argc, char **argv) {
     info.driver->clear(0);
     assert(surface->data[0] == 0 && primary->data[0] == 0x55);
     info.driver->custom_blit(primary, -1, NULL);
-    assert(frames == 1);
+    assert(frames == 1 && last_idle_tick == 4242);
     bmp_destroy(&primary);
     info.driver->shutdown();
     assert(info.driver->lock_write() == NULL && created == destroyed);

@@ -25,6 +25,15 @@ static TaskHandle_t audio_task, emulation_task;
 static esp_timer_handle_t clock_timer;
 static void (*clock_function)(void);
 static uint16_t palette[256];
+static TickType_t last_idle_tick;
+
+static void emulation_yield(void)
+{
+    TickType_t now = xTaskGetTickCount();
+    if ((TickType_t)(now - last_idle_tick) < pdMS_TO_TICKS(20)) return;
+    vTaskDelay(1);
+    last_idle_tick = xTaskGetTickCount();
+}
 
 void *mem_alloc(int size, bool fast)
 {
@@ -102,6 +111,7 @@ static void video_unlock(int count, rect_t *rectangles) {}
 static void video_blit(bitmap_t *bitmap, int count, rect_t *rectangles)
 {
     hu086_nes_frame((const uint8_t *const *)bitmap->line, palette);
+    last_idle_tick = xTaskGetTickCount();
 }
 static viddriver_t video = {
     "HU-086 ST7789", video_init, video_shutdown, video_mode, video_palette,
@@ -140,7 +150,7 @@ void osd_getinput(void)
             main_quit();
         }
     } else chord_since = 0;
-    taskYIELD();
+    emulation_yield();
 }
 
 void osd_getmouse(int *x, int *y, int *button) { *x = 0; *y = 0; *button = 0; }
@@ -151,6 +161,7 @@ int osd_init(void)
     nofrendo_log_chain_logfunc(log_line);
     hu086_audio_init();
     emulation_task = xTaskGetCurrentTaskHandle();
+    last_idle_tick = xTaskGetTickCount();
     atomic_store(&audio_stopping, false);
     return xTaskCreate(audio_worker, "nes-audio", 4096, NULL, 4, &audio_task) == pdPASS ? 0 : -1;
 }
@@ -199,7 +210,7 @@ void hu086_nes_run(const char *path)
 {
     char *arguments[] = {(char *)path};
     UBaseType_t priority = uxTaskPriorityGet(NULL);
-    vTaskPrioritySet(NULL, tskIDLE_PRIORITY);
+    vTaskPrioritySet(NULL, tskIDLE_PRIORITY + 1);
     int result = nofrendo_main(1, arguments);
     osd_shutdown();
     vTaskPrioritySet(NULL, priority);
