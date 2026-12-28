@@ -1,6 +1,7 @@
 """Check the JSON preceding streamed audio without contacting Muse."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -23,65 +24,98 @@ class SideChat(unittest.TestCase):
                         self.assertEqual('#define MUSE_SIDE_CHAT 1' in macros,
                                          bool(voice and board != 'WXM_WG1200'))
 
-    def test_destination_persistence_and_fail_closed_reads(self):
+    def test_destination_persistence_and_validation(self):
         root = Path(__file__).resolve().parents[1] / 'components/muse'
         source = (root / 'muse_settings.c').read_text()
-        begin = source.index('static char active_session[MUSE_SESSION_CAP]')
-        functions = source[begin:source.index('#endif', begin)]
-        begin = source.index('#if MUSE_SIDE_CHAT', source.index('esp_err_t muse_settings_init(void)'))
-        boot = source[begin + len('#if MUSE_SIDE_CHAT'):source.index('#endif', begin)]
+
+        def function(name):
+            begin = 0
+            while True:
+                begin = source.index(name, begin)
+                brace = source.index('\n{', begin)
+                if ';' not in source[begin:brace]:   # a forward declaration ends ';'
+                    break
+                begin += len(name)
+            end = source.index('\n}\n', begin)
+            return source[begin:end + 3]
+
         code = r'''
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
-#define MUSE_SESSION_CAP 65
+#define MUSE_CHAT_SESSION_MAX 36
 #define ESP_OK 0
-#define ESP_ERR_NVS_NOT_FOUND 1
-#define ESP_ERR_INVALID_ARG 2
+#define ESP_ERR_NVS_REMOVE_FAILED 9
 #define LOCKED(code) code
-static int s_nvs, read_error, set_error, commit_error;
-static bool present;
-static char stored[80], pending[80];
 typedef int esp_err_t;
-static int nvs_get_str(int handle, const char *key, char *out, size_t *size) {
-    assert(!strcmp(key, "chat_session"));
-    if (read_error) return read_error;
-    if (!present) return ESP_ERR_NVS_NOT_FOUND;
-    if (*size <= strlen(stored)) return 3;
-    strcpy(out, stored); *size = strlen(stored) + 1; return ESP_OK;
+static size_t strlcpy(char *d, const char *src, size_t n) {
+    size_t l = strlen(src);
+    if (n) {
+        size_t c = l < n - 1 ? l : n - 1;
+        memcpy(d, src, c);
+        d[c] = 0;
+    }
+    return l;
 }
+static struct { char chat_sid[MUSE_CHAT_SESSION_MAX + 1], side_sid[MUSE_CHAT_SESSION_MAX + 1]; } s;
+static int s_nvs, s_lock = 1, store_error;
+static char saved_chat[80], saved_side[80];
 static int nvs_set_str(int handle, const char *key, const char *value) {
-    assert(!strcmp(key, "chat_session"));
-    if (set_error) return set_error;
-    strcpy(pending, value); return ESP_OK;
+    if (store_error) return store_error;
+    if (!strcmp(key, "chat_sid")) strcpy(saved_chat, value);
+    else if (!strcmp(key, "side_sid")) strcpy(saved_side, value);
+    else assert(!"unexpected key");
+    return ESP_OK;
 }
-static int nvs_commit(int handle) {
-    if (commit_error) return commit_error;
-    strcpy(stored, pending); present = true; return ESP_OK;
+static int nvs_commit(int handle) { return store_error ? store_error : ESP_OK; }
+#define esp_err_to_name(e) "err"
+#define ESP_LOGW(tag, ...) ((void)0)
+#define pdPASS 1
+static int xTaskCreate(void (*task)(void *), const char *name, unsigned stack, void *arg, unsigned prio, void *out) {
+    (void)name; (void)stack; (void)prio; (void)out;
+    task(arg);
+    return pdPASS;
 }
-''' + functions + '\nstatic void boot(void) {\n' + boot + r'''
-}
+static void vTaskDelete(void *x) { (void)x; }
+''' + function('static bool session_id_ok') + '\n' + \
+            function('void muse_settings_chat_session') + '\n' + \
+            function('void muse_settings_side_chat') + '\n' + \
+            function('static void chat_set_ram') + '\n' + \
+            function('static void chat_store') + '\n' + \
+            function('bool muse_settings_set_chat_session') + '\n' + \
+            'static bool s_chat_storing;\n' + \
+            function('static void chat_store_task') + '\n' + \
+            function('bool muse_settings_replace_chat_session') + r'''
 int main(void) {
-    boot(); assert(!*muse_active_session());
-    assert(muse_save_session("hu086_side-1") == ESP_OK);
-    assert(!*muse_active_session());
-    boot(); assert(!strcmp(muse_active_session(), "hu086_side-1"));
-    assert(muse_save_session("next_side") == ESP_OK);
-    assert(!strcmp(muse_active_session(), "hu086_side-1"));
-    const char *bad[] = {"!", "a/b", "bad\"id", "line\nbreak"};
+    char out[80];
+    muse_settings_chat_session(out, sizeof(out)); assert(!*out);
+    assert(muse_settings_set_chat_session(""));
+    muse_settings_chat_session(out, sizeof(out)); assert(!*out);
+    assert(muse_settings_set_chat_session("hu086-side-1"));
+    muse_settings_chat_session(out, sizeof(out)); assert(!strcmp(out, "hu086-side-1"));
+    muse_settings_side_chat(out, sizeof(out)); assert(!strcmp(out, "hu086-side-1"));
+    assert(!strcmp(saved_chat, "hu086-side-1") && !strcmp(saved_side, "hu086-side-1"));
+    assert(muse_settings_set_chat_session(""));   /* back to the main chat: the side chat stays switchable */
+    muse_settings_chat_session(out, sizeof(out)); assert(!*out);
+    muse_settings_side_chat(out, sizeof(out)); assert(!strcmp(out, "hu086-side-1"));
+    const char *bad[] = {"!", "a/b", "bad\"id", "line\nbreak", "test_1"};
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++)
-        assert(muse_save_session(bad[i]) == ESP_ERR_INVALID_ARG);
-    char long_id[66]; memset(long_id, 'x', 65); long_id[65] = 0;
-    assert(muse_save_session(long_id) == ESP_ERR_INVALID_ARG);
-    commit_error = 5; assert(muse_save_session("failed") == 5); commit_error = 0;
-    set_error = 6; assert(muse_save_session("failed") == 6); set_error = 0;
-    boot(); assert(!strcmp(muse_active_session(), "next_side"));
-    read_error = 7; boot(); assert(!strcmp(muse_active_session(), "!")); read_error = 0;
-    strcpy(stored, "broken!"); boot(); assert(!strcmp(muse_active_session(), "!"));
-    memset(stored, 'x', 65); stored[65] = 0; boot(); assert(!strcmp(muse_active_session(), "!"));
-    assert(muse_save_session("") == ESP_OK);
-    boot(); assert(!*muse_active_session());
+        assert(!muse_settings_set_chat_session(bad[i]));
+    char long_id[38]; memset(long_id, 'x', 37); long_id[37] = 0;
+    assert(!muse_settings_set_chat_session(long_id));
+    long_id[36] = 0;
+    assert(muse_settings_set_chat_session(long_id));   /* 36 chars fit */
+    muse_settings_chat_session(out, sizeof(out)); assert(!strcmp(out, long_id));
+    assert(muse_settings_set_chat_session("hu086-side-1"));
+    /* A refused chat is replaced by a fresh one and stored through the save task. */
+    assert(!muse_settings_replace_chat_session("other-chat", "fresh-1"));
+    assert(muse_settings_replace_chat_session("hu086-side-1", "fresh-1"));
+    muse_settings_chat_session(out, sizeof(out)); assert(!strcmp(out, "fresh-1"));
+    assert(!strcmp(saved_chat, "fresh-1"));
+    assert(!muse_settings_replace_chat_session("hu086-side-1", "bad id"));
+    muse_settings_chat_session(out, sizeof(out)); assert(!strcmp(out, "fresh-1"));
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,34 +127,26 @@ int main(void) {
     def test_voice_destination(self):
         root = Path(__file__).resolve().parents[1] / 'components/muse'
         header = (root / 'muse_chat_priv.h').read_text()
-        source = (root / 'muse_chat_session.cpp').read_text()
-        start = source.index('static bool open_note(void)\n{')
         code = """
 #include <stdio.h>
 #include <string.h>
-#define MUSE_SIDE_CHAT 1
-#define MUSE_SESSION_CAP 65
-const char *session;
-const char *muse_active_session() { return session; }
-const char *muse_chat_node_id() { return "test-node"; }
-""" + header[header.index('#define MUSE_CHAT_NODE_MAX'):header.index('#define MUSE_CHAT_WAV_HEADER')]
-        code += source[start:source.index('    s_turn.chat_id = open_stream', start)]
-        code += """
+""" + header[header.index('#define MUSE_CHAT_NODE_MAX'):header.index('#define MUSE_CHAT_WAV_HEADER')] + """
+int main(int argc, char **argv) {
+    char head[MUSE_NOTE_HEAD_MAX];
+    size_t head_len = muse_note_head_session(head, sizeof(head), "test-node", argv[1]);
+    if (!head_len) return 1;
     fwrite(head, 1, head_len, stdout);
     fputs(MUSE_CHAT_NOTE_TAIL, stdout);
-    return true;
-}
-int main(int argc, char **argv) {
-    session = argv[1];
-    return open_note() ? 0 : 1;
+    return 0;
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / 'note'
             subprocess.run(['c++', '-x', 'c++', '-', '-o', exe], input=code, text=True, check=True)
-            for destination in ('', 'test_1-A', 'x' * 64):
+            for destination in ('', 'test-1-A', 'd455911d-01ef-4845-a5a3-8377e9866f49'):
                 body = json.loads(subprocess.check_output([exe, destination]))
                 self.assertEqual(body.get('session_id'), destination or None)
                 self.assertEqual(body['node_id'], 'test-node')
                 self.assertEqual(body['items'][0]['mime_type'], 'audio/wav')
-            self.assertNotEqual(subprocess.run([exe, '!']).returncode, 0)
+            for bad in ('!', 'test_1', 'x' * 37):
+                self.assertNotEqual(subprocess.run([exe, bad]).returncode, 0)
