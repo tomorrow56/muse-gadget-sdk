@@ -120,7 +120,7 @@ before adding a feature to one.
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 (experimental) | `esp32p4` | `devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd43` | `tools/muse/board.sh build p4lcd43` |
 | M5Stack Tab5 (experimental) | `esp32p4` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-tab5` | `tools/muse/board.sh build tab5` |
 | SpotPear ESP32-AI-1.28 v1.0 (experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-spotpear-esp32-ai-128` | `tools/muse/board.sh build spotpear` |
-| HU-086 (experimental; stock app0-only replacement) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-hu086` | `tools/muse/board.sh build hu086`; full flash disabled |
+| HU-086 (experimental; stock app0-only replacement) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-hu086` | `tools/muse/board.sh build hu086`; full flash disabled; see [devices/hu086.md](devices/hu086.md) |
 | VIEWE SmartRing-Plus | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-viewe-smartring-plus` | `tools/muse/board.sh build smartring-plus` |
 | M5Stack StickC Plus2 | `esp32` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stickc-plus2` | manual |
 | M5Stack Core2 (v1.0) | `esp32` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-core2` | `tools/muse/board.sh build core2` |

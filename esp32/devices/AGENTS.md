@@ -85,6 +85,8 @@ For the Cardputer keyboards, also read [m5stack/M5Cardputer](https://github.com/
 
 ## HU-086 stock-layout port
 
+Build and flash procedures are in [`hu086.md`](hu086.md).
+
 Hardware references are community analyses, not vendor schematics: https://gijin77.blog.jp/archives/46577853.html and https://gijin77.blog.jp/archives/46637438.html. The measured unit has ESP32-S3, 16 MiB Flash, 8 MiB octal PSRAM and a CH340 bridge. LCD ST7789: MOSI39/SCK40/DC38/RST41, no CS, active-low BL42, SPI mode 3, landscape 320x240, swap XY/mirror X and inversion enabled. PDM mic CLK5/DIN4; NS4168 speaker DOUT7/BCLK15/WS16 with amplifier enable17. Power hold1, active-low power key2. D-pad UP18/LEFT8/RIGHT46/DOWN14, B45/START48/A47/SELECT21. SD uses CLK10/CMD9/D0=11.
 
 Preserve the original bootloader, stock NVS, otadata, factory, ffat, model and coredump. Two reviewed layouts exist:
