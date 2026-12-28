@@ -243,9 +243,6 @@ struct conn_t {
     uint8_t *ws, *rx, *tf, *sr, *svc, *env;   /* PSRAM scratch */
     int64_t next_id;
     int64_t sub_id;
-#if MUSE_SIDE_CHAT
-    bool retried_subscription;
-#endif
     int64_t last_rx_us, last_ping_us, last_use_us;
 };
 
@@ -356,9 +353,11 @@ struct turn_t {
     size_t note_len;
     size_t pcm_bytes;        /* the note so far */
     size_t body_sent;
+    char sid[MUSE_CHAT_SESSION_MAX + 1];   /* the chat it goes to, "" the main (turn_chat) */
 #if CONFIG_MUSE_RESEND_NOTES
     bool note_up;            /* the note's last body chunk went out */
     int note_status;         /* the note request's HTTP status, 0 before one */
+    bool note_moved;         /* its side chat was refused and replaced: the note goes again, to the new one */
 #endif
     char *texts;             /* MAX_MSGS * TEXT_MAX: each message's text */
     uint32_t pcm_out;        /* reply audio frames handed to the voice task */
@@ -606,7 +605,7 @@ static void emit(muse_chat_ev_t type, const char *text)
     }
 #if CONFIG_MUSE_RESEND_NOTES
     if (type == MUSE_CHAT_EV_ERROR) {
-        ev.fail = muse_resend_failure(s_turn.note_status, s_turn.note_up);
+        ev.fail = s_turn.note_moved ? MUSE_CHAT_FAIL_RETRY : muse_resend_failure(s_turn.note_status, s_turn.note_up);
     }
 #endif
     /* Captions are lossy; the end of a turn, and whether the note got there, must get through. */
@@ -1296,22 +1295,113 @@ static bool resolve_vm(char *err, size_t err_cap)
     return false;
 }
 
-static bool open_subscription(void)
+/* Settings > Chat's side chat. Muse makes a side chat on its first message,
+ * and /chat/subscribe answers 404 for one it hasn't made yet: until a turn's
+ * message to it is acknowledged, or a call to it is live, the subscription
+ * follows the main chat (s_side_missing), so the connection stays up, then
+ * moves to the side chat.
+ * The subscription follows a turn's own chat (s_turn.sid) from the turn's
+ * start, and Settings > Chat's between turns: a chat chosen during a turn or
+ * a call takes over once it's over, never under a reply on its way. */
+static char s_sub_sid[MUSE_CHAT_SESSION_MAX + 1];       /* the chat the subscription follows, "" the main */
+static char s_side_missing[MUSE_CHAT_SESSION_MAX + 1];  /* a side chat Muse answered 404 for this boot */
+static bool call_busy(void);
+static void turn_fail(const char *why);
+
+/* A fresh side chat's id: a random (version 4) UUID, a chat Muse makes on its first message. */
+static void new_side_chat_id(char id[MUSE_CHAT_SESSION_MAX + 1])
+{
+    uint8_t b[16];
+    esp_fill_random(b, sizeof(b));
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    snprintf(id, MUSE_CHAT_SESSION_MAX + 1, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+/* Opens the subscription to `sid`'s replies ("" the main chat; a side chat Muse hasn't made yet: the main chat). */
+static bool open_subscription_to(const char *sid)
 {
     s_last_seq = s_last_row_seq = s_last_user_seq = 0;
-    const char *request = "{}";
-#if MUSE_SIDE_CHAT
-    char destination[MUSE_SESSION_CAP + 24];
-    const char *id = muse_active_session();
-    if (*id == '!') return false;
-    if (*id) {
-        snprintf(destination, sizeof(destination), "{\"session_id\":\"%s\"}", id);
-        request = destination;
+    if (!strcmp(sid, s_side_missing)) {
+        sid = "";   /* not made yet: the main chat until its first turn */
     }
-#endif
-    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", request,
+    strlcpy(s_sub_sid, sid, sizeof(s_sub_sid));
+    char body[24 + MUSE_CHAT_SESSION_MAX];
+    if (sid[0]) {
+        snprintf(body, sizeof(body), "{\"session_id\":\"%s\"}", sid);
+        ESP_LOGI(TAG, "following side chat %s", sid);
+    } else {
+        strlcpy(body, "{}", sizeof(body));
+    }
+    s_conn.sub_id = open_stream(K_SUB, "POST", "/chat/subscribe", "application/json", "application/x-ndjson", body,
                                 true);
     return s_conn.sub_id != 0;
+}
+
+/* A new connection's subscription: Settings > Chat's chat. */
+static bool open_subscription(void)
+{
+    char sid[MUSE_CHAT_SESSION_MAX + 1];
+    muse_settings_chat_session(sid, sizeof(sid));
+    return open_subscription_to(sid);
+}
+
+/* The subscription moves to `sid`'s replies if it follows another chat's. A question from the chat it leaves goes
+ * with it: its answer would name a message of another chat. False: the new subscription couldn't open, and the
+ * connection has to go. */
+static bool follow_chat(const char *sid)
+{
+    const char *want = strcmp(sid, s_side_missing) ? sid : "";
+    if (!strcmp(want, s_sub_sid)) {
+        return true;
+    }
+    muse_options_clear();
+    send_reset(s_conn.sub_id);
+    return open_subscription_to(want);
+}
+
+/* A note or typed turn's chat: Settings > Chat's as the turn starts, its own to the end (a choice meanwhile waits
+ * for the next turn), and the one the subscription follows. False: the subscription couldn't move, so the connection
+ * went and the turn failed. */
+static bool turn_chat(void)
+{
+    muse_settings_chat_session(s_turn.sid, sizeof(s_turn.sid));
+    if (follow_chat(s_turn.sid)) {
+        return true;
+    }
+    disconnect("subscribe failed");
+    turn_fail("CAN'T REACH MUSE");
+    return false;
+}
+
+/* Between turns and calls, the subscription follows Settings > Chat's chat; not while a reply that outlived its turn
+ * is still on its way (s_pending). False: as follow_chat(). */
+static bool follow_chosen_chat(void)
+{
+    if (!s_connected || s_turn.phase != P_IDLE || call_busy() || s_pending.active) {
+        return true;
+    }
+    char sid[MUSE_CHAT_SESSION_MAX + 1];
+    muse_settings_chat_session(sid, sizeof(sid));
+    return follow_chat(sid);
+}
+
+/* Muse has side chat `sid` now (a turn's message to it was acknowledged, or a call is live on it): if it hadn't made
+ * it (s_side_missing), the subscription can follow it from here on. */
+static void side_chat_made(const char *sid)
+{
+    if (sid[0] && !strcmp(sid, s_side_missing)) {
+        s_side_missing[0] = '\0';
+    }
+}
+
+/* A turn's message was acknowledged: a side chat Muse hadn't made (s_side_missing) it has made now, so the
+ * subscription moves there, before the reply. False: as follow_chat(). */
+static bool follow_made_side_chat(void)
+{
+    side_chat_made(s_turn.sid);
+    return follow_chat(s_turn.sid);
 }
 
 #if CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
@@ -1454,9 +1544,6 @@ static bool connect_once(char *err, size_t err_cap, int *http_status)
     c.next_id = 1;
     c.last_rx_us = c.last_ping_us = c.last_use_us = now_us();
     s_connected = true;
-#if MUSE_SIDE_CHAT
-    s_conn.retried_subscription = false;
-#endif
     if (!open_subscription()) {
         strlcpy(err, "Subscribe failed", err_cap);
         return false;
@@ -1684,7 +1771,7 @@ static bool turn_start(uint32_t gen, bool text
 
 static void turn_begin(uint32_t gen)
 {
-    if (!turn_start(gen, false)) {
+    if (!turn_start(gen, false) || !turn_chat()) {
         return;
     }
     if (VOICE_NOTE) {
@@ -1795,27 +1882,11 @@ static bool send_note_part(bool last)
  */
 static bool open_note(void)
 {
-#if MUSE_SIDE_CHAT
-    char head[MUSE_NOTE_HEAD_MAX + MUSE_SESSION_CAP + 20];
-#else
-    char head[MUSE_NOTE_HEAD_MAX];
-#endif
-    size_t head_len = muse_note_head(head, sizeof(head), muse_chat_node_id());
+    char head[MUSE_NOTE_HEAD_MAX];   /* names the node (muse_chat_priv.h) */
+    size_t head_len = muse_note_head_session(head, sizeof(head), muse_chat_node_id(), s_turn.sid);
     if (!head_len) {
         return false;
     }
-#if MUSE_SIDE_CHAT
-    /* Insert the validated ID after the opening brace, before streaming the WAV. */
-    const char *session = muse_active_session();
-    if (*session) {
-        char field[MUSE_SESSION_CAP + 20];
-        int n = snprintf(field, sizeof(field), "\"session_id\":\"%s\",", session);
-        if (*session == '!' || n <= 0 || (size_t)n >= sizeof(field) || head_len + n >= sizeof(head)) return false;
-        memmove(head + 1 + n, head + 1, head_len);
-        memcpy(head + 1, field, n);
-        head_len += n;
-    }
-#endif
     s_turn.chat_id = open_stream(K_CHAT, "POST", "/chat/stream", "application/json", nullptr, nullptr, false);
     if (!s_turn.chat_id) {
         return false;
@@ -1927,7 +1998,7 @@ static bool record_note(void)
     }
     mark(M_RELEASE);
     double secs = (double)s_turn.pcm_bytes / (MIC_RATE * 2);
-    if (secs < 0.3) {
+    if (secs < MUSE_CHAT_NOTE_MIN_MS / 1000.0) {
         turn_fail("DIDN'T CATCH THAT");   /* resets the half-sent request */
         return true;
     }
@@ -1980,13 +2051,6 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
         return;
     }
     cJSON *body = provided ? provided : cJSON_CreateObject();
-#if MUSE_SIDE_CHAT
-    const char *session = muse_active_session();
-    if (*session && body && !cJSON_AddStringToObject(body, "session_id", session)) {
-        cJSON_Delete(body);
-        body = nullptr;
-    }
-#endif
     if (!body || !cJSON_AddStringToObject(body, "node_id", node)) {   // never a body without its node
         cJSON_Delete(body);
         option_unsent("Out of memory. Try again.");
@@ -1999,6 +2063,9 @@ static void send_chat(const char *text, const char *modality, bool spoken, cJSON
     }
     if (spoken) {
         cJSON_AddStringToObject(body, "device", MUSE_CHAT_SPOKEN_DEVICE);
+    }
+    if (s_turn.sid[0] && !cJSON_GetObjectItem(body, "session_id")) {
+        cJSON_AddStringToObject(body, "session_id", s_turn.sid);   /* the turn's side chat (turn_chat) */
     }
     char *json = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
@@ -2046,7 +2113,7 @@ static void post_chat(const char *text)
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static void text_begin(const char *text, bool ui_text = false)
 {
-    if (!turn_start(0, true, ui_text, text)) {
+    if (!turn_start(0, true, ui_text, text) || !turn_chat()) {
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes (ui=%d)", (unsigned)strlen(text), (int)ui_text);
@@ -2069,7 +2136,7 @@ static void text_begin(const char *text, bool ui_text = false)
 #else
 static void text_begin(const char *text)
 {
-    if (!turn_start(0, true)) {
+    if (!turn_start(0, true) || !turn_chat()) {
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes", (unsigned)strlen(text));
@@ -3117,15 +3184,6 @@ static void incoming_play(uint32_t gen)
 
 static void on_event(cJSON *line)
 {
-#if MUSE_SIDE_CHAT
-    const char *session = muse_active_session();
-    cJSON *data = cJSON_GetObjectItem(line, "payload");
-    const char *scope = cJSON_GetStringValue(cJSON_GetObjectItem(data, "session_id"));
-    if (!scope) scope = cJSON_GetStringValue(cJSON_GetObjectItem(line, "session_id"));
-    bool thread = cJSON_IsTrue(cJSON_GetObjectItem(data, "is_thread")) ||
-                  cJSON_IsTrue(cJSON_GetObjectItem(line, "is_thread"));
-    if (*session ? (!scope || strcmp(scope, session)) : thread) return;
-#endif
     if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(line, "type")) ?: "", "event") != 0) {
         return;   /* the subscription ack */
     }
@@ -3330,17 +3388,6 @@ static void on_chat_ack(stream_t *s)
     cJSON *root = cJSON_Parse(s->line);
     cJSON *result = cJSON_GetObjectItem(root, "result");
     cJSON *ack = cJSON_IsObject(result) ? result : root;
-#if MUSE_SIDE_CHAT
-    const char *session = muse_active_session();
-    if (*session) {
-        const char *scope = cJSON_GetStringValue(cJSON_GetObjectItem(ack, "session_id"));
-        if (!scope || strcmp(session, scope) || !cJSON_IsTrue(cJSON_GetObjectItem(ack, "is_thread"))) {
-            cJSON_Delete(root);
-            turn_fail("CHECK SIDE CHAT");
-            return;
-        }
-    }
-#endif
     take_ack(ack);
     mark(M_ACK);
     ESP_LOGI(TAG, "chat/stream ack: user message %s", s_turn.user_ids[0]);
@@ -3869,18 +3916,15 @@ static bool stream_end(stream_t *s, bool ok)
             on_chat_ack(s);
         }
         close_stream(s);
-#if MUSE_SIDE_CHAT
-        if (ok && s_turn.acked && *muse_active_session() && !s_conn.sub_id) {
-            s_conn.retried_subscription = true;
-            if (!open_subscription()) return false;
-        }
-#endif
         s_turn.chat_id = 0;
         if (!ok) {
 #if CONFIG_MUSE_RESEND_NOTES
             s_turn.note_status = s->status;
 #endif
             turn_fail("MUSE DIDN'T TAKE IT");
+        } else if (s_turn.user_ids[0][0] && !follow_made_side_chat()) {
+            /* Muse has the message (MUSE_CHAT_EV_SENT went): only its reply is lost with the connection. */
+            return false;
         }
         break;
     case K_TTS:
@@ -3923,6 +3967,32 @@ static bool on_http_error(stream_t *s, const ApplicationResponseView &resp)
     memcpy(body, resp.body.data(), n);
     body[n] = '\0';
     ESP_LOGW(TAG, "stream %lld: HTTP %d %s", (long long)s->id, (int)resp.status, body);
+    if (s->kind == K_SUB && resp.status == 404 && s_sub_sid[0]) {
+        /* A side chat Muse hasn't made yet (its first message makes it): follow
+         * the main chat on this connection until a turn has gone to it. */
+        ESP_LOGI(TAG, "side chat %s not made yet: following the main chat until its first turn", s_sub_sid);
+        strlcpy(s_side_missing, s_sub_sid, sizeof(s_side_missing));
+        close_stream(s);
+        return open_subscription_to("");
+    }
+    if (s->kind == K_CHAT && resp.status == 404 && s_turn.sid[0]) {
+        /* Muse makes a side chat for an id it hasn't seen, but refuses one that
+         * was deleted (in the Muse app): turns go to a fresh side chat from now
+         * on, unless another chat was chosen meanwhile, and this turn's note is
+         * sent again. The fresh chat's first message makes it, so the
+         * subscription follows the main chat until then. The choice is stored
+         * by muse_settings, off this task's stack: it's in PSRAM, where a
+         * flash write asserts on boards that turn the cache off for one. */
+        char fresh[MUSE_CHAT_SESSION_MAX + 1];
+        new_side_chat_id(fresh);
+        if (muse_settings_replace_chat_session(s_turn.sid, fresh)) {
+            ESP_LOGW(TAG, "side chat %s refused (deleted?): turns go to a new side chat %s", s_turn.sid, fresh);
+            strlcpy(s_side_missing, fresh, sizeof(s_side_missing));
+        }
+#if CONFIG_MUSE_RESEND_NOTES
+        s_turn.note_moved = true;
+#endif
+    }
     return stream_end(s, false);
 }
 
@@ -3936,19 +4006,6 @@ static bool on_frame(const DecodedServiceFrame &f)
     case ServiceFrameKind::Response:
         s->status = f.response.status;
         if (f.response.status >= 400) {
-#if MUSE_SIDE_CHAT
-            /* An unknown thread is created by its first message. Subscribe again after its ACK. */
-            if (s->kind == K_SUB && f.response.status == 404 && *muse_active_session()) {
-                close_stream(s);
-                s_conn.sub_id = 0;
-                if (s_conn.retried_subscription) return false;
-                if (s_turn.acked) {
-                    s_conn.retried_subscription = true;
-                    return open_subscription();
-                }
-                return true;
-            }
-#endif
             return on_http_error(s, f.response);
         }
 #if CONFIG_MUSE_REALTIME_VOICE
@@ -4629,6 +4686,7 @@ static void handle(const cmd_t &cmd)
             turn_fail("SETTINGS CHANGED");
         }
         disconnect("settings changed");
+        s_side_missing[0] = '\0';   /* what another server or account has made isn't known */
         pending_clear();
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
         /* A reply the old session stored before this ran (one held back, then let through) goes with it: the turns
@@ -4761,6 +4819,9 @@ static void handle(const cmd_t &cmd)
             xQueueSend(s_events, &ev, 0);
             break;
         }
+        /* The answer goes to the chat its question came from: the one the subscription follows (follow_chat() lets
+         * the question go when it moves), whatever Settings > Chat chose since. */
+        strlcpy(s_turn.sid, s_sub_sid, sizeof(s_turn.sid));
         char interaction[40];
         uint32_t a = esp_random(), b = esp_random(), c = esp_random(), d = esp_random();
         snprintf(interaction, sizeof(interaction), "%08lx-%04lx-4%03lx-8%03lx-%04lx%08lx",
@@ -4836,6 +4897,10 @@ static void chat_task(void *arg)
         }
         if (!poll_socket()) {
             drop_connection("receive failed");
+            continue;
+        }
+        if (!follow_chosen_chat()) {
+            drop_connection("subscribe failed");
             continue;
         }
 #if CONFIG_MUSE_REALTIME_VOICE_CALL_REGISTER
@@ -4966,6 +5031,19 @@ extern "C" void muse_chat_start(void)
             s.line = nullptr;
         }
     }
+}
+
+extern "C" bool muse_chat_new_side_chat(char *out, size_t n)
+{
+    char id[MUSE_CHAT_SESSION_MAX + 1];
+    new_side_chat_id(id);
+    if (!muse_settings_set_chat_session(id)) {
+        return false;
+    }
+    if (out && n) {
+        strlcpy(out, id, n);
+    }
+    return true;
 }
 
 extern "C" void muse_chat_connect(void)
@@ -5102,6 +5180,17 @@ extern "C" void muse_chat_set_resting(bool resting)
 
 /* The call sizes its reply-buffer headroom by the largest frame body. */
 static_assert(SCRATCH <= MUSE_SESSION_FRAME_MAX, "inbound frames outgrew the call's reply headroom");
+
+extern "C" void muse_session_call_thread_id(char *out, size_t cap)
+{
+    muse_settings_chat_session(out, cap);
+}
+
+/* A call to a side chat Muse hadn't made makes it: once the call is over, follow_chosen_chat() follows it there. */
+extern "C" void muse_session_call_thread_live(const char *thread_id)
+{
+    side_chat_made(thread_id);
+}
 
 extern "C" int64_t muse_session_call_open(bool media, const char *path, const char *content_type, const char *body,
                                           bool end_body)

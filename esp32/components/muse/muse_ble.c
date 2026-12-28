@@ -343,7 +343,7 @@ static void run_command(char *cmd, muse_line_origin_t origin)
 #endif
 #if MUSE_SIDE_CHAT
     } else if (!wireless && !strcmp(cmd, "chat_session")) {
-        if (muse_save_session(v) != ESP_OK) res = "error: invalid session or save failed";
+        if (!muse_settings_set_chat_session(v)) res = "error: invalid session or save failed";
 #endif
     } else if (!strcmp(cmd, "volume") && parse_int(v, 0, 100, &n)) {
         muse_settings_set_volume_by(n, MUSE_VOL_BY_PHONE);   /* shown "Set by phone" */
