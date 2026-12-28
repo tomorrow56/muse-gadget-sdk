@@ -174,7 +174,8 @@ static bool muse_mame_tts_start(const char *text)
     auto body = [](void *arg) {
         auto *job = static_cast<job_t *>(arg);
         mame_tts_options_t options = MAME_TTS_OPTIONS_DEFAULT();
-        options.voice = VOICE;
+        const int chosen = muse_settings_mame_voice();
+        options.voice = chosen >= 0 ? chosen : VOICE;
         options.volume = 1.0f;
         auto write = [](void *user, const int16_t *pcm, size_t samples) {
             auto *j = static_cast<job_t *>(user);
@@ -246,6 +247,12 @@ static size_t muse_mame_tts_read(uint8_t *out, size_t cap)
         }
     }
     return n;
+}
+
+const char *muse_mame_tts_voice_name(void)
+{
+    const int chosen = muse_settings_mame_voice();
+    return mame_tts_voice_name(chosen >= 0 ? chosen : VOICE);
 }
 
 void muse_mame_tts_register(void)

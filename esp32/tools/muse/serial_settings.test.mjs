@@ -1,7 +1,7 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates. Apache-2.0.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { MuseSerial, parseStatus, settingKeys, settingValue } from './serial_settings.mjs';
+import { MuseSerial, MAME_VOICES, parseStatus, settingKeys, settingValue, ttsChoices } from './serial_settings.mjs';
 
 const initial = () => ({ board: 'SpotPear ESP32-AI-1.28 v1.0', device: {
   name: 'MuseGadget-test', fw: 'test', sleep: 0, brightness: 80, volume: 70, mic_gain: 30, speaker: true,
@@ -140,6 +140,19 @@ test('malformed voice status fails while custom build defaults remain readable',
   assert.throws(() => parseStatus('@status ' + JSON.stringify(status)), { code: 'STATUS' });
   status.tts.voice = 'ja-JP-Neural2-B';
   assert.equal(settingValue(parseStatus('@status ' + JSON.stringify(status)), 'tts_voice'), 'ja-JP-Neural2-B');
+});
+
+test('mame-tts provider exposes its own voice names', async t => {
+  const port = new Port(); port.state.tts = { enabled: true, provider: 'mame-tts', voice: 'mio' };
+  const { session } = await connect(port); t.after(() => session.close());
+  assert.ok(settingKeys(port.state).includes('tts_voice'));
+  assert.deepEqual(ttsChoices(port.state), MAME_VOICES);
+  const status = await session.set('tts_voice', 'yamato', ttsChoices(port.state));
+  assert.equal(settingValue(status, 'tts_voice'), 'yamato');
+  assert.deepEqual(port.commands.slice(1), ['>tts_voice=yamato', '>status']);
+  for (const bad of ['ja-JP-Wavenet-A', 'yamato\n>sleep=0']) {
+    assert.throws(() => session.set('tts_voice', bad, ttsChoices(port.state)), { code: 'VALUE' });
+  }
 });
 
 test('side chat selection persists its ID and can return to main', async t => {

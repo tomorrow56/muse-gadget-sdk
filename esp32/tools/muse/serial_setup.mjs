@@ -1,5 +1,5 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates. Apache-2.0.
-import { MuseSerial, SETTINGS, TTS_VOICES, settingKeys, settingValue } from './serial_settings.mjs?v=side-chat-1';
+import { MuseSerial, SETTINGS, TTS_VOICES, ttsChoices, settingKeys, settingValue } from './serial_settings.mjs?v=side-chat-1';
 import { DEFAULT_LANGUAGE, TEXT, translate, errorText } from './serial_i18n.mjs?v=side-chat-1';
 import { flattenStatus, statusValue } from './serial_status.mjs';
 const $ = id => document.getElementById(id);
@@ -80,12 +80,23 @@ function show(status, { preserveDraft = false } = {}) {
   confirmed = status; readAt = Date.now();
   if (!preserveDraft) {
     $('destination').value = status.chat_session ? 'side' : 'main';
-    $('tts-custom')?.remove();
+    const sel = $('tts_voice'), choices = ttsChoices(status);
+    sel.replaceChildren();
+    const placeholder = document.createElement('option');
+    placeholder.value = ''; placeholder.disabled = true; placeholder.textContent = t('ttsChoose');
+    sel.append(placeholder);
+    const wavenetLabel = v => t(`ttsVoice${'ABCD'[TTS_VOICES.indexOf(v)]}`);
+    const mameLabel = { yamato: 'yamato · Japanese male', mio: 'mio · Japanese female', heart: 'heart · English female', michael: 'michael · English male' };
+    for (const v of choices) {
+      const option = document.createElement('option');
+      option.value = v; option.textContent = TTS_VOICES.includes(v) ? wavenetLabel(v) : (mameLabel[v] ?? v);
+      sel.append(option);
+    }
     const voice = settingValue(status, 'tts_voice');
-    if (voice && !TTS_VOICES.includes(voice)) {
+    if (voice && !choices.includes(voice)) {
       const option = document.createElement('option');
       option.id = 'tts-custom'; option.value = voice; option.textContent = voice; option.disabled = true;
-      $('tts_voice').append(option);
+      sel.append(option);
     }
     for (const key of keys) {
       if (key === 'speaker') $(key).checked = settingValue(status, key);
@@ -135,7 +146,7 @@ $('settings').onsubmit = e => {
     const requested = values(), edits = changed(); if (!edits.length) return;
     let saving = '';
     try {
-      for (const key of edits) { saving = key; show(await session.set(key, requested[key])); event('eventSaved', { setting: key }); }
+      for (const key of edits) { saving = key; show(await session.set(key, requested[key], key === 'tts_voice' ? ttsChoices(confirmed) : undefined)); event('eventSaved', { setting: key }); }
       message('saved', 'success');
     } catch (error) {
       confirmed = null; readAt = null; renderStatus();

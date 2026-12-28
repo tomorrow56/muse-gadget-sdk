@@ -150,6 +150,12 @@ void muse_settings_set_text_size_default(int size);
 const char *muse_settings_tts_voice(void);
 esp_err_t muse_settings_set_tts_voice(const char *voice);
 #endif
+#if CONFIG_MUSE_MAME_TTS
+/* mame-tts: the chosen voice's index 0-3, or -1 for the build default.
+ * The setter takes a name (yamato, mio, heart, michael) or "default". */
+int muse_settings_mame_voice(void);
+esp_err_t muse_settings_set_mame_voice(const char *voice);
+#endif
 bool muse_settings_wifi_on(void);
 bool muse_settings_ble_on(void);
 /* StopWatch: false selects realtime PTT; true selects voice notes only. */

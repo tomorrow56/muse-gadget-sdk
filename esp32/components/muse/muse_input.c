@@ -87,6 +87,9 @@
 #endif
 #include "muse_perf.h"
 #include "muse_settings.h"
+#if CONFIG_MUSE_MAME_TTS
+#include "muse_mame_tts.h"
+#endif
 #if CONFIG_MUSE_UI_THEME
 #include "muse_theme.h"
 #endif
@@ -118,7 +121,7 @@
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
 #endif
-#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_GOOGLE_TTS
+#if CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_GOOGLE_TTS || CONFIG_MUSE_MAME_TTS
 #include "cJSON.h"
 #endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
@@ -3484,6 +3487,15 @@ static bool console_command(char *line, bool whole)
             bool have_tts = tts && cJSON_AddBoolToObject(tts, "enabled", true) &&
                             cJSON_AddStringToObject(tts, "voice", muse_settings_tts_voice()) &&
                             cJSON_AddStringToObject(tts, "language", CONFIG_MUSE_GOOGLE_TTS_LANGUAGE);
+            char *tts_json = have_tts ? cJSON_PrintUnformatted(tts) : NULL;
+            cJSON_Delete(tts);
+            const char *tts_key = tts_json ? ",\"tts\":" : "";
+            const char *tts_value = tts_json ? tts_json : "";
+#elif CONFIG_MUSE_MAME_TTS
+            cJSON *tts = cJSON_CreateObject();
+            bool have_tts = tts && cJSON_AddBoolToObject(tts, "enabled", true) &&
+                            cJSON_AddStringToObject(tts, "provider", "mame-tts") &&
+                            cJSON_AddStringToObject(tts, "voice", muse_mame_tts_voice_name());
             char *tts_json = have_tts ? cJSON_PrintUnformatted(tts) : NULL;
             cJSON_Delete(tts);
             const char *tts_key = tts_json ? ",\"tts\":" : "";

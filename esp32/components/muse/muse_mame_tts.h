@@ -14,6 +14,9 @@ extern "C" {
  * CONFIG_MUSE_MAME_TTS_MODEL_DIR, loaded once on first use. */
 void muse_mame_tts_register(void);
 
+/* The effective voice's name: the saved choice, else the build default. */
+const char *muse_mame_tts_voice_name(void);
+
 #ifdef __cplusplus
 }
 #endif

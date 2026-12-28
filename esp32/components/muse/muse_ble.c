@@ -340,6 +340,9 @@ static void run_command(char *cmd, muse_line_origin_t origin)
 #if CONFIG_MUSE_GOOGLE_TTS
     } else if (!strcmp(cmd, "tts_voice")) {
         if (muse_settings_set_tts_voice(v) != ESP_OK) res = "error: unsupported voice or save failed";
+#elif CONFIG_MUSE_MAME_TTS
+    } else if (!strcmp(cmd, "tts_voice")) {
+        if (muse_settings_set_mame_voice(v) != ESP_OK) res = "error: unsupported voice or save failed";
 #endif
 #if MUSE_SIDE_CHAT
     } else if (!wireless && !strcmp(cmd, "chat_session")) {

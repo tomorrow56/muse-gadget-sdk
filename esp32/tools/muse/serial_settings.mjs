@@ -5,6 +5,8 @@ export class MuseSerialError extends Error {
 }
 
 export const TTS_VOICES = Object.freeze(['ja-JP-Wavenet-A', 'ja-JP-Wavenet-B', 'ja-JP-Wavenet-C', 'ja-JP-Wavenet-D']);
+export const MAME_VOICES = Object.freeze(['yamato', 'mio', 'heart', 'michael']);
+export function ttsChoices(status) { return status?.tts?.provider === 'mame-tts' ? MAME_VOICES : TTS_VOICES; }
 export const SETTINGS = Object.freeze({
   sleep: { min: 0, max: 3600 }, brightness: { min: 10, max: 100 },
   volume: { min: 0, max: 100 }, mic_gain: { min: 0, max: 36 }, speaker: { boolean: true },
@@ -19,9 +21,9 @@ export function settingValue(status, key) {
 export function settingKeys(status) {
   return Object.keys(SETTINGS).filter(key => !SETTINGS[key].optional ||
     (key === 'chat_session' ? typeof status.chat_session === 'string' :
-      status.tts?.enabled === true && status.tts?.language === 'ja-JP'));
+      status.tts?.enabled === true && (status.tts?.language === 'ja-JP' || status.tts?.provider === 'mame-tts')));
 }
-export function validateSetting(key, value) {
+export function validateSetting(key, value, choices) {
   const rule = Object.hasOwn(SETTINGS, key) ? SETTINGS[key] : null;
   if (!rule) throw new MuseSerialError('KEY', 'This setting is not supported.');
   if (key === 'chat_session') {
@@ -30,7 +32,8 @@ export function validateSetting(key, value) {
     }
     return value;
   }
-  if (rule.choices ? !rule.choices.includes(value) : rule.boolean ? typeof value !== 'boolean' :
+  const allowed = choices ?? rule.choices;
+  if (allowed ? !allowed.includes(value) : rule.boolean ? typeof value !== 'boolean' :
     !Number.isInteger(value) || value < rule.min || value > rule.max) {
     throw new MuseSerialError('VALUE', 'The value is outside the allowed range.');
   }
@@ -131,8 +134,8 @@ export class MuseSerial {
   }
   query(timeout) { return this.enqueue(() => this.queryNow(timeout)); }
   queryNow(timeout) { return this.request('status', parseStatus, timeout); }
-  set(key, value) {
-    const wire = validateSetting(key, value);
+  set(key, value, choices) {
+    const wire = validateSetting(key, value, choices);
     return this.enqueue(async () => {
       const command = `${key}=${wire}`;
       await this.request(command, line => {

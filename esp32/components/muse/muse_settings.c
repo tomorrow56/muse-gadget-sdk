@@ -113,6 +113,11 @@ static const char *const s_tts_voices[] = {
 /* 255 means the configured build default, including custom voice names. */
 static atomic_uchar s_tts_voice = 255;
 #endif
+#if CONFIG_MUSE_MAME_TTS
+static const char *const s_mame_voices[] = { "yamato", "mio", "heart", "michael" };
+/* 255 means the configured build default. */
+static atomic_uchar s_mame_voice = 255;
+#endif
 static nvs_handle_t s_nvs;
 static muse_setting_cb_t s_listener;
 static int s_text_default = MUSE_TEXT_SMALL;
@@ -276,6 +281,11 @@ esp_err_t muse_settings_init(void)
     uint8_t voice = 255;
     if (nvs_get_u8(s_nvs, "tts_voice", &voice) != ESP_OK || voice >= 4) voice = 255;
     atomic_store(&s_tts_voice, voice);
+#endif
+#if CONFIG_MUSE_MAME_TTS
+    uint8_t mv = 255;
+    if (nvs_get_u8(s_nvs, "mame_voice", &mv) != ESP_OK || mv >= 4) mv = 255;
+    atomic_store(&s_mame_voice, mv);
 #endif
     load_u8("volume", &s.volume);
     if (nvs_get_u8(s_nvs, "speaker", &b) == ESP_OK) {
@@ -1066,6 +1076,32 @@ esp_err_t muse_settings_set_tts_voice(const char *voice)
         err = nvs_set_u8(s_nvs, "tts_voice", index);
         if (err == ESP_OK) err = nvs_commit(s_nvs);
         if (err == ESP_OK) atomic_store(&s_tts_voice, index);
+    });
+    return err;
+}
+#endif
+#if CONFIG_MUSE_MAME_TTS
+int muse_settings_mame_voice(void)
+{
+    unsigned index = atomic_load(&s_mame_voice);
+    return index < 4 ? (int)index : -1;
+}
+
+esp_err_t muse_settings_set_mame_voice(const char *voice)
+{
+    if (!voice) return ESP_ERR_INVALID_ARG;
+    uint8_t index = 255;
+    if (strcmp(voice, "default")) {
+        for (index = 0; index < 4; index++) {
+            if (!strcmp(voice, s_mame_voices[index])) break;
+        }
+        if (index == 4) return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err;
+    LOCKED({
+        err = nvs_set_u8(s_nvs, "mame_voice", index);
+        if (err == ESP_OK) err = nvs_commit(s_nvs);
+        if (err == ESP_OK) atomic_store(&s_mame_voice, index);
     });
     return err;
 }
