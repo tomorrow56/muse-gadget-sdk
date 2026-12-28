@@ -82,6 +82,10 @@ void muse_chat_set_resting(bool resting);
 
 /* Token set and Wi-Fi up: a press can start a turn. */
 bool muse_chat_ready(void);
+/* The VM session is up: a note kept while it connected can start streaming. */
+bool muse_chat_connected(void);
+/* Connects in the background if not already connected; unlike muse_chat_test, doesn't reconnect a live session. */
+void muse_chat_ensure(void);
 
 /* Press: connects if needed and starts streaming speech to the VM. */
 void muse_chat_turn_begin(void);

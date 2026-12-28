@@ -1148,7 +1148,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
 #endif
     s_rec_n = s_sent = 0;
     s_live = s_tried = false;
-    if (!s_rec || (muse_chat_ready() && !s_held_count)) {
+    if (!s_rec || (muse_chat_connected() && !s_held_count)) {
         go_live();
     }
 #if CONFIG_MUSE_PHOTO_NOTES
@@ -1241,7 +1241,7 @@ static bool record(bool seeded, bool barge_in, size_t *held, char *why, size_t c
         }
         n += MUSE_AUDIO_CHUNK;
         bool tick = n % (MUSE_AUDIO_CHUNK * 5) == 0;
-        if (tick && s_rec && !s_live && !gave_up && !s_held_count && muse_chat_ready() && rec_owner_current()) {
+        if (tick && s_rec && !s_live && !gave_up && !s_held_count && muse_chat_connected() && rec_owner_current()) {
             ESP_LOGI(TAG, "Muse in reach: streaming the note so far");
             go_live();
         }
@@ -2110,7 +2110,7 @@ static bool held_due(void)
     }
     int64_t now = esp_timer_get_time();
     s_waiting = now - s_held[0].at_us < HELD_KEEP_US;
-    bool ready = muse_chat_ready();
+    bool ready = muse_chat_connected();
     if (ready && !was_ready) {
         s_next_send_us = 0;
         s_send_backoff_us = RETRY_MIN_US;
@@ -2184,6 +2184,8 @@ static bool can_record(void)
 {
     if (!muse_wifi_connected()) {
         muse_wifi_apply();   /* retry now, not after the backoff */
+    } else if (!muse_chat_connected()) {
+        muse_chat_ensure();   /* get the VM session up while the note records */
     }
     bool ready = muse_chat_ready();
 #if HOLD_NOTES

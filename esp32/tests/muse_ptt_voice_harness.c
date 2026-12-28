@@ -274,7 +274,10 @@ static int64_t call_asked_us;   /* 229 */
 static bool dup_sent;
 void muse_wifi_apply(void) { ++wifi_applies; }
 void muse_wifi_power(muse_wifi_power_t p) { (void)p; }
+static int chat_ensures;
 bool muse_chat_ready(void) { return ready; }
+bool muse_chat_connected(void) { return ready; }
+void muse_chat_ensure(void) { ++chat_ensures; }
 void muse_chat_status(muse_chat_status_t *s) { s->state=ready?MUSE_CHAT_REACHABLE:MUSE_CHAT_OFFLINE; }
 void muse_chat_set_resting(bool v) { (void)v; }
 void muse_audio_power(bool v) { (void)v; }
@@ -314,7 +317,7 @@ muse_chat_fail_t muse_chat_turn_failure(void) { return last_fail; }
  * 190-215) record or send their notes. */
 static bool toggle_records(void) { return scenario==164 || scenario==166; }
 static bool stop_at_note;
-static bool unit_note(void) { return (scenario>=167 && scenario<=169) || (scenario>=190 && scenario<=215) || scenario==217 || scenario==218 || scenario==89 || scenario==92; }
+static bool unit_note(void) { return (scenario>=167 && scenario<=169) || (scenario>=190 && scenario<=215) || scenario==217 || scenario==218 || scenario==89 || scenario==92 || scenario==308; }
 static bool (*turn_guard)(void);
 void muse_chat_turn_begin(void) {
     ++notes; note_begin_us=clock_us; last_fail=MUSE_CHAT_FAIL_NONE; turn_guard=NULL;
@@ -541,6 +544,7 @@ esp_err_t muse_audio_read(int16_t *p,size_t n) {
     if(scenario==222 && frame==20) { clock_us+=11000000; ready=true; }   /* the voice task busy past the wait; then back */
     if(scenario==223 && frame==7) wifi_only=true;   /* Wi-Fi back... */
     if(scenario==223 && frame==15) ready=true;      /* ...and Muse in reach a little later */
+    if(scenario==308 && frame==7) ready=true;       /* the session connects while the note records */
     if((scenario==224 || scenario==226) && frame==5) {   /* a talk press while the call waits (226: behind another ask) */
         if(scenario==226) { muse_input_event_t c={.type=MUSE_PTT_CALL,.epoch=muse_input_call_epoch(),.at_us=clock_us}; xQueueSend(&queue,&c,0); }
         push(MUSE_PTT_DOWN);
@@ -595,7 +599,7 @@ esp_err_t muse_audio_read(int16_t *p,size_t n) {
         muse_input_event_t u={.type=MUSE_PTT_UP,.synthetic=true,.epoch=muse_input_call_epoch(),.at_us=clock_us};
         xQueueSend(&queue,&u,0);
     }
-    if(unit_note() && scenario<210) {
+    if(unit_note() && (scenario<210 || scenario==308)) {
         if(frame==note_release_frame) push(scenario==169 && NOTE_TOGGLE ? MUSE_PTT_DOWN : MUSE_PTT_UP);
         if(scenario==196 && frame==3) push(MUSE_PTT_DOWN);   /* a finger lands on the hands-free note */
         if(scenario==200 && frame==3) {   /* listening turned off, and straight back on */
@@ -2007,6 +2011,21 @@ int main(int argc,char **argv) {
         char why[96];
         assert(record(true,true,&held,why,sizeof(why)));
         assert(note_frames==(size_t)(frame-f0-SETTLE_CHUNKS)*MUSE_AUDIO_CHUNK);   /* every read after the settle, none of it */
+        drop_rec(); free(s_pre); return 0;
+    }
+    if(scenario==308) {
+        /* A press while Wi-Fi is up but Muse's session is still connecting
+         * records into the held-note buffer first; when the session comes up
+         * the note streams from the start instead of failing the turn. */
+        clock_us=1000000;
+        ready=false; wifi_only=true;
+        note_release_frame=12;
+        assert(can_record() && s_rec && chat_ensures==1 && !notes);
+        size_t held;
+        char why[96];
+        assert(record(false,false,&held,why,sizeof(why)) && notes==1);
+        assert(note_begin_us-1000000>=140000);   /* after frame 7, at the next five-chunk tick */
+        assert(held==12*MUSE_AUDIO_CHUNK && note_frames==s_rec_n);
         drop_rec(); free(s_pre); return 0;
     }
     if(scenario==193) {

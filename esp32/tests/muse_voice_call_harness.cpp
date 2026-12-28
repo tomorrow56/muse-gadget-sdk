@@ -152,6 +152,15 @@ bool muse_chat_ready(void)
     return s_configured;
 }
 
+bool muse_chat_connected(void)
+{
+    return s_configured;
+}
+
+void muse_chat_ensure(void)
+{
+}
+
 bool muse_chat_configured(void)
 {
     return s_configured;

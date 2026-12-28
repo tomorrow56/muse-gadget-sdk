@@ -636,6 +636,9 @@ int main(void)
                 with self.subTest(board=board, scenario=scenario):
                     self.run_case('voice', scenario, board=board, realtime=0)
 
+    def test_a_note_pressed_while_muse_connects_streams_from_the_start(self):
+        self.run_case('voice', 308, board=1, realtime=0)
+
     def test_toggle_note_ignores_release_and_sends_on_second_press(self):
         self.run_case('voice', 164, board=3, realtime=0)
 

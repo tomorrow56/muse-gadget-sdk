@@ -1477,6 +1477,16 @@ bool muse_chat_ready(void)
     return s_events && muse_link_vm_linked() && muse_wifi_connected() && muse_link_req_ready();
 }
 
+bool muse_chat_connected(void)
+{
+    return muse_chat_ready();
+}
+
+void muse_chat_ensure(void)
+{
+    /* Home Link owns and maintains its session. */
+}
+
 /* muse_chat_turn_guard(): here the note goes up on the voice task as it's recorded, and the guard is asked before
  * each part, as Muse's session does. */
 static bool (*s_guard)(void);

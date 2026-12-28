@@ -181,6 +181,8 @@ static bool s_ended;
 
 void muse_chat_start(void) {}
 bool muse_chat_ready(void) { return true; }
+bool muse_chat_connected(void) { return true; }
+void muse_chat_ensure(void) {}
 static bool (*s_turn_guard)(void);   /* muse_chat_turn_guard: what the session asks before each part */
 void muse_chat_turn_begin(void) { s_turn_guard = NULL; }
 void muse_chat_turn_guard(bool (*wanted)(void)) { s_turn_guard = wanted; }

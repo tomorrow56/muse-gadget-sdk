@@ -196,7 +196,7 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 /* ---- Voice task <-> session task ---- */
 
 enum cmd_type_t : uint8_t {
-    CMD_CONNECT, CMD_FORGET, CMD_BEGIN, CMD_END, CMD_CANCEL, CMD_TEXT,
+    CMD_CONNECT, CMD_ENSURE, CMD_FORGET, CMD_BEGIN, CMD_END, CMD_CANCEL, CMD_TEXT,
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     CMD_UI_TEXT,
 #endif
@@ -250,7 +250,7 @@ struct conn_t {
 };
 
 static conn_t s_conn;
-static bool s_connected;
+static std::atomic<bool> s_connected{false};
 static muse_account_vm_t s_vm;       /* cached per-VM credentials */
 static bool s_vm_direct;           /* s_vm.vm_token is the device token itself */
 /* How to authenticate on s_vm: a keyed device's VM gets the device-key
@@ -4623,6 +4623,13 @@ static void handle(const cmd_t &cmd)
             ensure_connected();
         }
         break;
+    case CMD_ENSURE:
+        if (!s_connected && muse_chat_configured() && muse_wifi_connected()) {
+            s_auto_next_us = 0;
+            s_auto_backoff_us = AUTO_RETRY_MIN_US;
+            muse_chat_report(MUSE_CHAT_TESTING, "Connecting...");
+        }
+        break;
     case CMD_FORGET:
         muse_options_clear();
         if (s_turn.phase != P_IDLE) {
@@ -4973,6 +4980,11 @@ extern "C" void muse_chat_connect(void)
     post(CMD_CONNECT, 0);
 }
 
+extern "C" void muse_chat_ensure(void)
+{
+    post(CMD_ENSURE, 0);
+}
+
 extern "C" void muse_chat_forget(void)
 {
 #if CONFIG_MUSE_DICTATION_FIELD
@@ -4984,6 +4996,11 @@ extern "C" void muse_chat_forget(void)
 extern "C" bool muse_chat_ready(void)
 {
     return s_cmds && muse_chat_configured() && muse_wifi_connected();
+}
+
+extern "C" bool muse_chat_connected(void)
+{
+    return s_connected;
 }
 
 #if CONFIG_MUSE_RESEND_NOTES

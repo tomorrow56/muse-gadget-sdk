@@ -3898,17 +3898,21 @@ static void update_chrome(float now)
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
     /*
      * On Wi-Fi, Ready also needs Muse: a VM the gateway can't reach (a 502
-     * from a sleeping VM, say) says so instead. The retries' Connecting keeps
-     * the last failure, so the label doesn't flicker back to Ready between them.
+     * from a sleeping VM, say) says so instead. A retry says Connecting, and
+     * the last failure stays between attempts instead of flickering to Ready.
      */
     static bool s_vm_unreachable;
     if (w.state == MUSE_WIFI_CONNECTED) {
-        if (h.state == MUSE_CHAT_UNREACHABLE) {
-            s_vm_unreachable = true;
-        } else if (h.state != MUSE_CHAT_TESTING) {
-            s_vm_unreachable = false;
+        if (h.state == MUSE_CHAT_TESTING) {
+            s_idle_name = "Connecting...";
+        } else {
+            if (h.state == MUSE_CHAT_UNREACHABLE) {
+                s_vm_unreachable = true;
+            } else {
+                s_vm_unreachable = false;
+            }
+            if (s_vm_unreachable) s_idle_name = "Can't reach Muse";
         }
-        if (s_vm_unreachable) s_idle_name = "Can't reach Muse";
     } else {
         s_vm_unreachable = false;
     }
