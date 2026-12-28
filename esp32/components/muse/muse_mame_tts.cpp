@@ -135,6 +135,7 @@ struct job_t {
     std::atomic<bool> cancel{false};
     std::atomic<bool> done{false};
     std::atomic<bool> failed{false};
+    std::atomic<unsigned> underruns{0};
     StreamBufferHandle_t pcm = nullptr;
 };
 /* Only the chat task touches this pointer. Workers only touch their job. */
@@ -185,6 +186,15 @@ static bool muse_mame_tts_start(const char *text)
             return sent == bytes;
         };
         mame_tts_err_t err = mame_tts_speak(s_tts, job->text, &options, write, job);
+        mame_tts_stats_t st;
+        mame_tts_get_stats(s_tts, &st);
+        ESP_LOGI(TAG, "synth: %u samples, %d sentences, %lld ms (audio %u ms, first %lld ms, "
+                 "text %lld enc %lld dec %lld voc %lld write %lld), %u underruns",
+                 (unsigned)st.samples, (int)st.sentences, (long long)(st.total_us / 1000),
+                 (unsigned)(st.samples * 1000 / 24000), (long long)(st.first_audio_us / 1000),
+                 (long long)(st.text_us / 1000), (long long)(st.encoder_us / 1000),
+                 (long long)(st.decoder_us / 1000), (long long)(st.vocoder_us / 1000),
+                 (long long)(st.write_us / 1000), job->underruns.load());
         if (err != MAME_TTS_OK && err != MAME_TTS_CANCELLED) {
             ESP_LOGW(TAG, "synthesis failed: %d", (int)err);
             job->failed.store(true);
@@ -193,7 +203,7 @@ static bool muse_mame_tts_start(const char *text)
         vTaskDeleteWithCaps(nullptr);
     };
     if (!s_job->pcm ||
-        xTaskCreatePinnedToCoreWithCaps(body, "mame_tts", 12 * 1024, s_job, 4, nullptr, 1,
+        xTaskCreatePinnedToCoreWithCaps(body, "mame_tts", 12 * 1024, s_job, 8, nullptr, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         if (s_job->pcm) {
             vStreamBufferDelete(s_job->pcm);
@@ -228,8 +238,12 @@ static size_t muse_mame_tts_read(uint8_t *out, size_t cap)
         return 0;
     }
     size_t n = cap ? xStreamBufferReceive(s_job->pcm, out, cap, 0) : 0;
-    if (!n && s_job->done.load(std::memory_order_acquire)) {
-        release_job();
+    if (!n) {
+        if (s_job->done.load(std::memory_order_acquire)) {
+            release_job();
+        } else {
+            s_job->underruns++;
+        }
     }
     return n;
 }
