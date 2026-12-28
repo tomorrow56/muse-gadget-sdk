@@ -49,7 +49,7 @@ static size_t read(uint8_t *out,size_t cap){
  if(state!=MUSE_TTS_DONE)return 0;
  size_t n=std::min(cap,remaining);memset(out,0x45,n);remaining-=n;return n;
 }
-static const muse_tts_provider_t provider={start,read,[]{return state;},cancel};
+static const muse_tts_provider_t provider={start,read,[]{return state;},cancel,0};
 struct { const muse_tts_provider_t *load(){return &provider;} } s_tts;
 '''+source[begin:end]+r'''
 int main(int argc,char **argv){

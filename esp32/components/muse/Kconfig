@@ -1022,6 +1022,66 @@ menu "Muse"
         depends on MUSE_GOOGLE_TTS
         default "ja-JP-Wavenet-B"
 
+    config MUSE_MAME_TTS
+        bool "Read voice-note replies with on-device mame-tts"
+        depends on MUSE_VOICE_SESSION && SPIRAM && !MUSE_VOICE_SESSION_COMPACT_BUFFERS && !MUSE_REALTIME_VOICE
+        default n
+        help
+            Speaks replies on the gadget itself with mame-tts-esp32 (the
+            vendored components/mame_tts), a small Japanese/English
+            synthesizer. No network, key or account is needed. Its three
+            model files (chibi-tts-looped-cnn.bin, mame-yomi.bin,
+            english.bin) load once from the SD card; without them replies
+            stay text-only. When MUSE_GOOGLE_TTS is enabled too, this
+            provider wins.
+
+    config MUSE_MAME_TTS_SD
+        bool "Mount the SD card for the mame-tts models"
+        depends on MUSE_MAME_TTS
+        default y
+        help
+            The models live in a directory on a FAT32 SD card read in
+            1-bit SDMMC mode. Off: mount nothing and never speak; other
+            firmware can still register a provider that hands the engine
+            blobs of its own.
+
+    config MUSE_MAME_TTS_MODEL_DIR
+        string "mame-tts model directory"
+        depends on MUSE_MAME_TTS_SD
+        default "/sdcard/mame-tts"
+
+    config MUSE_MAME_TTS_SD_CLK
+        int "SD card CLK pin"
+        depends on MUSE_MAME_TTS_SD
+        default -1
+        range -1 48
+
+    config MUSE_MAME_TTS_SD_CMD
+        int "SD card CMD pin"
+        depends on MUSE_MAME_TTS_SD
+        default -1
+        range -1 48
+
+    config MUSE_MAME_TTS_SD_D0
+        int "SD card D0 pin"
+        depends on MUSE_MAME_TTS_SD
+        default -1
+        range -1 48
+
+    choice MUSE_MAME_TTS_VOICE
+        prompt "mame-tts voice"
+        depends on MUSE_MAME_TTS
+        default MUSE_MAME_TTS_VOICE_MIO
+        config MUSE_MAME_TTS_VOICE_YAMATO
+            bool "YAMATO (Japanese, male)"
+        config MUSE_MAME_TTS_VOICE_MIO
+            bool "MIO (Japanese, female)"
+        config MUSE_MAME_TTS_VOICE_HEART
+            bool "HEART (English, female)"
+        config MUSE_MAME_TTS_VOICE_MICHAEL
+            bool "MICHAEL (English, male)"
+    endchoice
+
     config MUSE_REALTIME_VOICE
         bool "Live voice calls with Muse (experimental)"
         depends on (MUSE_VOICE_SESSION || HOMEHUB_VOICE) && SPIRAM

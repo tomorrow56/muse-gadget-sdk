@@ -32,7 +32,7 @@ class Hu086Storage(unittest.TestCase):
 #define ESP_IMAGE_VERIFY_SILENT 0
 #define NVS_DEFAULT_PART_NAME "nvs"
 #if CONFIG_MUSE_HU086_NES_LAUNCHER
-#define TEST_APP_SIZE 0x370000
+#define TEST_APP_SIZE 0x3f0000
 #else
 #define TEST_APP_SIZE 0x3f0000
 #endif

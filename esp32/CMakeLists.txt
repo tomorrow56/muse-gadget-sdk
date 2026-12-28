@@ -18,7 +18,7 @@ project(muse-gadget)
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/validate_config.cmake")
 if(CONFIG_MUSE_HU086_NES_LAUNCHER)
     add_custom_target(hu086_check_muse_size ALL
-        COMMAND "${PYTHON}" -c "from pathlib import Path; import sys; size=Path(sys.argv[1]).stat().st_size; print('HU-086 signed Muse image:', size, 'bytes; slot limit with guard:', 0x36f000); sys.exit(0 if 0 < size <= 0x36f000 else 'HU-086 Muse exceeds the NES/Muse layout slot')" "${CMAKE_BINARY_DIR}/muse-gadget.bin"
+        COMMAND "${PYTHON}" -c "from pathlib import Path; import sys; size=Path(sys.argv[1]).stat().st_size; print('HU-086 signed Muse image:', size, 'bytes; slot limit with guard:', 0x3ef000); sys.exit(0 if 0 < size <= 0x3ef000 else 'HU-086 Muse exceeds the NES/Muse layout slot')" "${CMAKE_BINARY_DIR}/muse-gadget.bin"
         DEPENDS gen_project_binary VERBATIM)
     add_custom_target(hu086_refuse_flash
         COMMAND ${CMAKE_COMMAND} -E echo "HU-086 NES/Muse layout: generic flashing is disabled; exact-range deployment requires explicit approval."

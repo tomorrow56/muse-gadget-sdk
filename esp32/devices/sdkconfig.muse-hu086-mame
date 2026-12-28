@@ -1,0 +1,14 @@
+# HU-086 on-device TTS: mame-tts-esp32 speaks replies as 24 kHz PCM, no
+# network or API key. Append after sdkconfig.muse-hu086 (-nes):
+#   ...;devices/sdkconfig.muse-hu086;devices/sdkconfig.muse-hu086-mame
+# The engine reads its models from /sdcard/mame-tts/ on the board's SD slot
+# (CLK 10, CMD 9, D0 11): chibi-tts-looped-cnn.bin, mame-yomi.bin, english.bin.
+# This fragment turns Google TTS off; leave it out to use Google TTS.
+CONFIG_MUSE_MAME_TTS=y
+# CONFIG_MUSE_GOOGLE_TTS is not set
+CONFIG_MUSE_MAME_TTS_SD=y
+CONFIG_MUSE_MAME_TTS_MODEL_DIR="/sdcard/mame-tts"
+CONFIG_MUSE_MAME_TTS_SD_CLK=10
+CONFIG_MUSE_MAME_TTS_SD_CMD=9
+CONFIG_MUSE_MAME_TTS_SD_D0=11
+CONFIG_MUSE_MAME_TTS_VOICE_MIO=y

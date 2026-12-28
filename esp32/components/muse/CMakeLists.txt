@@ -132,6 +132,9 @@ if(CONFIG_MUSE_ENABLED)
     if(CONFIG_MUSE_GOOGLE_TTS)
         list(APPEND srcs "muse_google_tts.cpp")
     endif()
+    if(CONFIG_MUSE_MAME_TTS)
+        list(APPEND srcs "muse_mame_tts.cpp")
+    endif()
     list(APPEND srcs "muse_chat_text.c")
     if(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
@@ -418,9 +421,12 @@ set(muse_priv_requires
     noise_core noise_device_key_auth minimp3 muse_vstream tinyh264 libvpx_vp8 muse_mirror muse_gadget_ble capabilities_registry
     esp_lcd esp_adc esp_driver_i2s esp_driver_ledc esp_driver_spi esp_driver_uart esp_wifi
     esp_driver_pcnt efuse bootloader_support app_update esp_partition esp_mm
-    # The Sticky's microSD (CONFIG_MUSE_STICKY_SD). Requirements are resolved
-    # before Kconfig values exist, so these can't depend on it; only the code does.
-    fatfs esp_driver_sdspi sdmmc)
+    # The Sticky's microSD (CONFIG_MUSE_STICKY_SD) and mame-tts's model card
+    # (CONFIG_MUSE_MAME_TTS_SD). Requirements are resolved before Kconfig
+    # values exist, so these can't depend on them; only the code does.
+    fatfs esp_driver_sdspi sdmmc
+    # On-device TTS (CONFIG_MUSE_MAME_TTS); vendored, always in the tree.
+    mame_tts)
 # The ESP-VoCat's capacitive pad peripheral exists on ESP32-S3.
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND muse_priv_requires esp_driver_touch_sens)

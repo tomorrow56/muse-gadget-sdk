@@ -89,10 +89,10 @@ Build and flash procedures are in [`hu086.md`](hu086.md).
 
 Hardware references are community analyses, not vendor schematics: https://gijin77.blog.jp/archives/46577853.html and https://gijin77.blog.jp/archives/46637438.html. The measured unit has ESP32-S3, 16 MiB Flash, 8 MiB octal PSRAM and a CH340 bridge. LCD ST7789: MOSI39/SCK40/DC38/RST41, no CS, active-low BL42, SPI mode 3, landscape 320x240, swap XY/mirror X and inversion enabled. PDM mic CLK5/DIN4; NS4168 speaker DOUT7/BCLK15/WS16 with amplifier enable17. Power hold1, active-low power key2. D-pad UP18/LEFT8/RIGHT46/DOWN14, B45/START48/A47/SELECT21. SD uses CLK10/CMD9/D0=11.
 
-Preserve the original bootloader, stock NVS, otadata, factory, ffat, model and coredump. Two reviewed layouts exist:
+Preserve the original bootloader, stock NVS, otadata, factory, ffat and coredump. Two reviewed layouts exist:
 
 - `partitions_hu086.csv` keeps the stock layout and splits only former XiaoZhi `app0`: Muse `app0` at 0xB10000, size 0x3F0000, plus `muse_nvs` at 0xF00000, size 0x10000.
-- `partitions_hu086_nes.csv` adds the signed NES/Muse selector without moving stock data: Muse `app0` at 0xB10000, size 0x370000; `nes_menu` `ota_1` at 0xE80000, size 0x80000; `muse_nvs` at 0xF00000, size 0x10000.
+- `partitions_hu086_nes.csv` adds the signed NES/Muse selector and drops the stock `model` spiffs (its Xiaozhi TTS data is unused): Muse `app0` at 0xB10000, size 0x3F0000; `muse_nvs` at 0xF00000, size 0x10000; `nes_menu` `ota_1` at 0xF10000, size 0x80000.
 
 `hu086_storage.c` isolates Muse's NVS; the HU-086 owner-reset policy retains vendor data without changing other boards. Obtain explicit approval before each device write and verify the full backup, exact device identity, image bounds and every byte outside the approved write ranges. Keep backups, credentials, build fragments, runtime dumps and credential-bearing images private and outside Git. Never use full-chip erase, generated `flash_args` or generic flashing; `tools/muse/board.sh` refuses full flashing for this board. `tools/muse/hu086_image.py` only inspects or assembles a private initial image.
 

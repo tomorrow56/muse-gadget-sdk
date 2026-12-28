@@ -1,0 +1,10 @@
+menu "mame-tts-esp32"
+
+    config MAME_TTS_SIMD
+        bool "Target-specific SIMD inner loops"
+        default y
+        help
+            The vendored kernels have SIMD inner loops for ESP32, ESP32-S3
+            and ESP32-P4. Turn this off for a plain-C build, which is slower.
+
+endmenu

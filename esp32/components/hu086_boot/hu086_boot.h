@@ -3,8 +3,8 @@
 #include "esp_err.h"
 
 #define HU086_MUSE_OFFSET 0xb10000
-#define HU086_MUSE_SIZE 0x370000
-#define HU086_MENU_OFFSET 0xe80000
+#define HU086_MUSE_SIZE 0x3f0000
+#define HU086_MENU_OFFSET 0xf10000
 #define HU086_MENU_SIZE 0x80000
 
 esp_err_t hu086_boot_confirm_menu(void);

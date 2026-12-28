@@ -36,7 +36,9 @@
 #include "muse_board.h"
 #include "muse_ble.h"
 #include "muse_chat.h"
-#if CONFIG_MUSE_GOOGLE_TTS
+#if CONFIG_MUSE_MAME_TTS
+#include "muse_mame_tts.h"
+#elif CONFIG_MUSE_GOOGLE_TTS
 #include "muse_google_tts.h"
 #endif
 #include "muse_input.h"
@@ -195,7 +197,9 @@ void muse_app_run(const muse_board_t *board)
     }
 
     muse_f2_boot();   /* the F2 flash check, when armed (muse_f2.h) */
-#if CONFIG_MUSE_GOOGLE_TTS
+#if CONFIG_MUSE_MAME_TTS
+    muse_mame_tts_register();   /* wins over Google TTS when both are enabled */
+#elif CONFIG_MUSE_GOOGLE_TTS
     muse_google_tts_register();
 #endif
     muse_chat_start();

@@ -3669,6 +3669,46 @@ static void decode(void)
         pace_silently();
         return;
     }
+    const muse_tts_provider_t *tts = s_tts.load();
+    if (s_turn.spoken && tts && tts->pcm_rate > 0) {
+        /* A PCM provider's stream needs no frame lookahead: every complete
+         * sample can go to the resampler as it arrives. */
+        if (s_turn.down_rate != tts->pcm_rate) {
+            ESP_LOGI(TAG, "reply audio: %d Hz PCM", (int)tts->pcm_rate);
+            s_turn.down_rate = tts->pcm_rate;
+            resampler_init(&s_turn.down, tts->pcm_rate, MIC_RATE);
+        }
+        while (s_turn.mp3_len >= 2 &&
+               xStreamBufferSpacesAvailable(s_out) >= (MINIMP3_MAX_SAMPLES_PER_FRAME / 2 + 8) * sizeof(int16_t)) {
+            size_t chunk = s_turn.mp3_len;
+            if (chunk > MINIMP3_MAX_SAMPLES_PER_FRAME / 2 * sizeof(int16_t)) {
+                chunk = MINIMP3_MAX_SAMPLES_PER_FRAME / 2 * sizeof(int16_t);
+            }
+            memcpy(s_pcm, s_turn.mp3, chunk);
+            size_t n = resample(&s_turn.down, s_pcm, chunk / 2, s_pcm16);
+            if (s_turn.gen == s_gen.load()) {
+                mark(M_AUDIO);
+                xStreamBufferSend(s_out, s_pcm16, n * sizeof(int16_t), 0);
+            }
+            s_turn.pcm_out += n;
+            memmove(s_turn.mp3, s_turn.mp3 + chunk, s_turn.mp3_len - chunk);
+            s_turn.mp3_len -= chunk;
+        }
+        msg_t &m = s_turn.msgs[s_turn.tts_msg];
+        if (s_turn.mp3_ended && s_turn.mp3_len < 2) {
+            if (s_turn.pcm_out == m.pcm_start && !m.emptied) {
+                ESP_LOGW(TAG, "speech made no audio; showing message %s without it", m.id);
+                s_turn.spoken = false;
+                pace_shown(m, s_turn.tts_msg);
+                return;
+            }
+            m.pcm_end = s_turn.pcm_out;
+            m.pcm_frames = s_turn.pcm_out - m.pcm_start;
+            m.tts = TTS_FINISHED;
+            s_turn.tts_msg = -1;
+        }
+        return;
+    }
     /*
      * minimp3 only takes a frame once it can see the next one's header. Given
      * less, it resets and says to skip all of it, which drops speech and clicks.

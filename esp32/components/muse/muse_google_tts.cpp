@@ -212,6 +212,7 @@ void muse_google_tts_register(void)
         .read = muse_google_tts_read,
         .state = muse_google_tts_state,
         .cancel = muse_google_tts_cancel,
+        .pcm_rate = 0,
     };
     muse_tts_set_provider(&provider);
 }

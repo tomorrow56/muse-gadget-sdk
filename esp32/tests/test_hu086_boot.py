@@ -43,8 +43,8 @@ typedef struct {
 typedef struct { char project_name[32]; } esp_app_desc_t;
 typedef struct { uint32_t offset, size; } esp_partition_pos_t;
 typedef struct { uint32_t image_len; } esp_image_metadata_t;
-static esp_partition_t muse = {0, 16, 0xb10000, 0x370000, 0x1000, "app0", false, false};
-static esp_partition_t menu = {0, 17, 0xe80000, 0x80000, 0x1000, "nes_menu", false, false};
+static esp_partition_t muse = {0, 16, 0xb10000, 0x3f0000, 0x1000, "app0", false, false};
+static esp_partition_t menu = {0, 17, 0xf10000, 0x80000, 0x1000, "nes_menu", false, false};
 static esp_partition_t nvs = {1, 2, 0xf00000, 0x10000, 0x1000, "muse_nvs", false, false};
 static const esp_partition_t *running, *boot;
 static int state = ESP_OTA_IMG_VALID, sets, marks, signature_error, state_error, mark_error, descriptor_error;
@@ -101,7 +101,7 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     bool is_menu = !strncmp(argv[1], "menu", 4);
     running = boot = is_menu ? &menu : &muse;
-    if (strstr(argv[1], "size")) muse.size = 0x3f0000;
+    if (strstr(argv[1], "size")) muse.size = 0x370000;
     if (strstr(argv[1], "address")) menu.address += 0x10000;
     if (strstr(argv[1], "missing")) strcpy(menu.label, "wrong");
     if (strstr(argv[1], "nvs")) nvs.address = 0x9000;
@@ -175,10 +175,11 @@ int main(int argc, char **argv) {
             return {row.split(',')[0]: row.split(',')[1:] for row in (ROOT / name).read_text().splitlines() if row}
         old, new = table('partitions_hu086.csv'), table('partitions_hu086_nes.csv')
         for name, fields in old.items():
-            if name != 'app0':
+            if name != 'app0' and name != 'model':
                 self.assertEqual(new[name], fields, name)
-        self.assertEqual(new['app0'], ['app', 'ota_0', '0xb10000', '0x370000', ''])
-        self.assertEqual(new['nes_menu'], ['app', 'ota_1', '0xe80000', '0x80000', ''])
+        self.assertNotIn('model', new)
+        self.assertEqual(new['app0'], ['app', 'ota_0', '0xb10000', '0x3f0000', ''])
+        self.assertEqual(new['nes_menu'], ['app', 'ota_1', '0xf10000', '0x80000', ''])
 
     def test_health_hook_is_opt_in_and_follows_validation(self):
         app = (ROOT / 'main/app.c').read_text()

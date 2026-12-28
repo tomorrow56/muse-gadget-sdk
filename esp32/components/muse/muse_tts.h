@@ -60,7 +60,8 @@ typedef struct {
     /* Starts speaking `text` (UTF-8, NUL-terminated; copy it, it doesn't
      * outlive the call). False to show this message in silence instead. */
     bool (*start)(const char *text);
-    /* Copies up to `len` bytes of MP3 that have arrived; 0 if none yet. */
+    /* Copies up to `len` bytes of MP3 that have arrived; 0 if none yet.
+     * With pcm_rate > 0, little-endian 16-bit mono PCM at that rate instead. */
     size_t (*read)(uint8_t *buf, size_t len);
     /* The current request's state. The session reads it before draining with
      * read(), so once it says DONE or FAILED, a read of 0 means the end. */
@@ -68,6 +69,8 @@ typedef struct {
     /* Drops the request in flight, if any. Called when a turn ends or is
      * interrupted; harmless when idle. */
     void (*cancel)(void);
+    /* 0 (the default) for an MP3 stream; a rate such as 24000 for raw PCM. */
+    int32_t pcm_rate;
 } muse_tts_provider_t;
 
 /* Sets the provider (all four functions required), or NULL for text-only

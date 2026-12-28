@@ -13,11 +13,7 @@
 #endif
 
 #define HU086_APP_OFFSET 0xb10000
-#if CONFIG_MUSE_HU086_NES_LAUNCHER
-#define HU086_APP_SIZE 0x370000
-#else
 #define HU086_APP_SIZE 0x3f0000
-#endif
 #define HU086_NVS_SIZE 0x10000
 #define HU086_NVS_LABEL "muse_nvs"
 
